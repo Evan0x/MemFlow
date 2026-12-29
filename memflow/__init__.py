@@ -8,6 +8,7 @@ from .memory_manager import MemoryManager, TensorRecord
 from .eviction import AdaptivePolicy, EvictionPolicy, FIFOPolicy, LRUPolicy, LFUPolicy
 from .layer_executor import LayerExecutionStats, LayerExecutor
 from .prefetch import PrefetchStats, Prefetcher
+from .gpt2 import GPT2Adapter, GenerationMetrics
 
 __all__ = [
     "ProcessMemory",
@@ -28,4 +29,6 @@ __all__ = [
     "LayerExecutor",
     "PrefetchStats",
     "Prefetcher",
+    "GPT2Adapter",
+    "GenerationMetrics",
 ]

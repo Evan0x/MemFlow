@@ -13,6 +13,7 @@ dependencies = [
     "psutil",
     "safetensors",
     "numpy",
+    "transformers",
 ]
 
 [project.scripts]
@@ -20,6 +21,7 @@ memflow-example = "memflow.example:main"
 memflow-storage-example = "memflow.storage_example:main"
 memflow-memory-example = "memflow.memory_example:main"
 memflow-execution-example = "memflow.execution_example:main"
+memflow-gpt2 = "memflow.gpt2_example:main"
 
 [tool.setuptools.packages.find]
 include = ["memflow*"]

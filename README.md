@@ -48,3 +48,7 @@ tensors, and PyTorch/runtime overhead are excluded.
 
 Prefetching can be enabled with `executor.configure_prefetch(depth=2,
 enabled=True)`. Call `executor.close()` when finished to shut down workers.
+
+GPT-2 integration and generation are documented in
+`docs/gpt2_integration.md`. It supports local/Hugging Face safetensors
+checkpoints and reports generation timing and process memory.
