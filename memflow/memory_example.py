@@ -11,7 +11,7 @@ from .storage import TensorStorage
 def main() -> None:
     with tempfile.TemporaryDirectory() as directory:
         storage = TensorStorage(directory)
-        manager = MemoryManager(budget_bytes=4 * 4, storage=storage)
+        manager = MemoryManager(budget_bytes=4 * 4, storage=storage, policy="fifo")
         first = manager.register(torch.ones(4, dtype=torch.float32))
         second = manager.register(torch.zeros(4, dtype=torch.float32))
         print(f"Managed bytes: {manager.managed_bytes}/{manager.budget_bytes}")

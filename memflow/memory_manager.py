@@ -2,15 +2,16 @@
 
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Deque, Dict, Iterator, Optional
+from typing import Deque, Dict, Iterator, Optional, Union
 
 import torch
 
 from .metadata import TensorMetadata
 from .profiler import ProcessMemory, process_memory
 from .storage import TensorStorage
+from .eviction import EvictionPolicy, make_policy
 
 
 @dataclass
@@ -22,6 +23,7 @@ class TensorRecord:
     access_count: int = 0
     last_access_time: Optional[datetime] = None
     pin_count: int = 0
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     @property
     def resident(self) -> bool:
@@ -31,15 +33,21 @@ class TensorRecord:
 class MemoryManager:
     """Keep registered tensors within a logical-byte resident memory budget."""
 
-    def __init__(self, budget_bytes: int, storage: Optional[TensorStorage] = None):
+    def __init__(self, budget_bytes: int, storage: Optional[TensorStorage] = None,
+                 policy: Union[str, EvictionPolicy] = "fifo"):
         if budget_bytes <= 0:
             raise ValueError("budget_bytes must be greater than zero")
         self.budget_bytes = budget_bytes
         self.storage = storage or TensorStorage()
+        self.policy = make_policy(policy)
         self._records: Dict[str, TensorRecord] = {}
         self._fifo: Deque[str] = deque()
         self.current_managed_bytes = 0
         self.peak_managed_bytes = 0
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.eviction_count = 0
+        self.bytes_evicted = 0
 
     @property
     def managed_bytes(self) -> int:
@@ -68,6 +76,7 @@ class MemoryManager:
         """Return a resident tensor, loading it from disk when offloaded."""
         record = self._record(tensor_id)
         if not record.resident:
+            self.cache_misses += 1
             size = record.metadata.logical_size_bytes
             if size > self.budget_bytes:
                 raise MemoryError(f"tensor requires {size} bytes, larger than budget {self.budget_bytes}")
@@ -76,6 +85,8 @@ class MemoryManager:
             self.current_managed_bytes += size
             self.peak_managed_bytes = max(self.peak_managed_bytes, self.current_managed_bytes)
             self._fifo.append(tensor_id)
+        else:
+            self.cache_hits += 1
         record.access_count += 1
         record.last_access_time = datetime.now(timezone.utc)
         return record.tensor  # type: ignore[return-value]
@@ -108,21 +119,21 @@ class MemoryManager:
 
     def _make_room(self, required: int, exclude: Optional[str] = None) -> None:
         while self.current_managed_bytes + required > self.budget_bytes:
-            evicted = False
-            for _ in range(len(self._fifo)):
-                candidate = self._fifo.popleft()
-                record = self._records.get(candidate)
-                if candidate == exclude or record is None or not record.resident:
-                    continue
-                if record.pin_count:
-                    self._fifo.append(candidate)
-                    continue
-                record.tensor = None
-                self.current_managed_bytes -= record.metadata.logical_size_bytes
-                evicted = True
-                break
-            if not evicted:
+            excluded_tensor = None
+            if exclude is not None and self._records[exclude].resident:
+                excluded_tensor = self._records[exclude].tensor
+                self._records[exclude].tensor = None
+            candidate = self.policy.select_victim(self._records, self._fifo)
+            if excluded_tensor is not None:
+                self._records[exclude].tensor = excluded_tensor
+            if candidate is None:
                 raise MemoryError("cache budget cannot be satisfied: all resident tensors are pinned")
+            record = self._records[candidate]
+            record.tensor = None
+            self.current_managed_bytes -= record.metadata.logical_size_bytes
+            self.eviction_count += 1
+            self.bytes_evicted += record.metadata.logical_size_bytes
+            self._fifo = deque(item for item in self._fifo if item != candidate)
 
     def _record(self, tensor_id: str) -> TensorRecord:
         try:

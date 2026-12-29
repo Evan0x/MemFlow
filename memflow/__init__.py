@@ -5,6 +5,7 @@ from .profiler import ProcessMemory, process_memory
 from .tensor_inspection import inspect_tensor
 from .storage import IOStats, LazyTensor, TensorStorage
 from .memory_manager import MemoryManager, TensorRecord
+from .eviction import EvictionPolicy, FIFOPolicy, LRUPolicy, LFUPolicy
 
 __all__ = [
     "ProcessMemory",
@@ -16,4 +17,8 @@ __all__ = [
     "TensorStorage",
     "MemoryManager",
     "TensorRecord",
+    "EvictionPolicy",
+    "FIFOPolicy",
+    "LRUPolicy",
+    "LFUPolicy",
 ]
