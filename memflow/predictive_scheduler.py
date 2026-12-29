@@ -83,6 +83,14 @@ class PredictiveScheduler:
         if estimate and io_seconds:
             self.prediction_errors.append(io_seconds - estimate)
 
+    def budget_changed(self, budget_bytes: int) -> None:
+        """Reduce speculative prefetching when the new budget leaves little slack."""
+        if self.manager.managed_bytes + self.manager.reserved_bytes >= budget_bytes:
+            self.prefetcher.cancel()
+            self.prefetcher.depth = 0
+        else:
+            self.prefetcher.depth = min(getattr(self.prefetcher, "_configured_depth", self.lookahead), self.lookahead)
+
     def evict_expired(self, position: int) -> None:
         for tensor_id, lifetime in self.graph.lifetimes.items():
             if lifetime.reusable_weight and lifetime.last_use <= position:

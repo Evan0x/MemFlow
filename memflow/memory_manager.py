@@ -83,6 +83,23 @@ class MemoryManager:
             return self.current_managed_bytes
 
     @property
+    def reserved_bytes(self) -> int:
+        with self._lock:
+            return sum(self._prefetch_reservations.values())
+
+    def set_budget(self, budget_bytes: int) -> bool:
+        """Change capacity and evict only unpinned tensors when possible."""
+        if budget_bytes <= 0:
+            raise ValueError("budget_bytes must be greater than zero")
+        with self._lock:
+            self.budget_bytes = budget_bytes
+            try:
+                self._make_room(self.reserved_bytes)
+            except MemoryError:
+                return False
+            return self.current_managed_bytes + self.reserved_bytes <= self.budget_bytes
+
+    @property
     def records(self) -> Dict[str, TensorRecord]:
         """Return the registry for inspection; tensor references are not copied."""
         return self._records
@@ -99,7 +116,7 @@ class MemoryManager:
             record = TensorRecord(metadata=self.storage.load(tensor_id).metadata, tensor=tensor)
             self._records[tensor_id] = record
             self._fifo.append(tensor_id)
-            self._make_room(metadata_bytes, exclude=tensor_id)
+            self._make_room(metadata_bytes + self.reserved_bytes, exclude=tensor_id)
             self.current_managed_bytes += metadata_bytes
             self.peak_managed_bytes = max(self.peak_managed_bytes, self.current_managed_bytes)
             return tensor_id
@@ -123,7 +140,7 @@ class MemoryManager:
                 size = record.metadata.logical_size_bytes
                 if size > self.budget_bytes:
                     raise MemoryError(f"tensor requires {size} bytes, larger than budget {self.budget_bytes}")
-                self._make_room(size)
+                self._make_room(size + self.reserved_bytes)
                 started = time.perf_counter()
                 record.tensor = self.storage.load(tensor_id).materialize()
                 if hasattr(self.policy, "observe_reload"):

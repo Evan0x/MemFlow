@@ -11,6 +11,7 @@ from .prefetch import PrefetchStats, Prefetcher
 from .gpt2 import GPT2Adapter, GenerationMetrics
 from .execution_graph import ExecutionGraph, OperationNode, TensorLifetime
 from .predictive_scheduler import PredictiveScheduler, SchedulingDecision
+from .memory_budget import DynamicBudgetController, MemoryPressure, MemoryPressureMonitor
 
 __all__ = [
     "ProcessMemory",
@@ -38,4 +39,7 @@ __all__ = [
     "TensorLifetime",
     "PredictiveScheduler",
     "SchedulingDecision",
+    "DynamicBudgetController",
+    "MemoryPressure",
+    "MemoryPressureMonitor",
 ]

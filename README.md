@@ -64,6 +64,10 @@ Predictive scheduling and its fallback behavior are documented in
 [docs/predictive_scheduling.md](docs/predictive_scheduling.md). Schedules can be
 exported with `export_schedule(path)`.
 
+Dynamic fixed/adaptive cache budgets are documented in
+[docs/dynamic_budget.md](docs/dynamic_budget.md). Budget monitoring is
+best-effort and does not guarantee prevention of operating-system OOM events.
+
 For conceptual comparisons with Accelerate, FlexGen, DeepSpeed ZeRO-Inference,
 and llama.cpp, see [docs/comparison.md](docs/comparison.md). No cross-runtime
 performance claim is made without matched local measurements.
