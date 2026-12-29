@@ -49,6 +49,14 @@ tensors, and PyTorch/runtime overhead are excluded.
 Prefetching can be enabled with `executor.configure_prefetch(depth=2,
 enabled=True)`. Call `executor.close()` when finished to shut down workers.
 
+Run the reproducible benchmark suite with:
+
+```bash
+python -m memflow.benchmark --output-dir benchmark-results
+```
+
+It exports measured CSV/JSON data and charts. See `docs/benchmark_report.md`.
+
 GPT-2 integration and generation are documented in
 `docs/gpt2_integration.md`. It supports local/Hugging Face safetensors
 checkpoints and reports generation timing and process memory.
