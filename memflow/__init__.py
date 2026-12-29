@@ -13,6 +13,7 @@ from .execution_graph import ExecutionGraph, OperationNode, TensorLifetime
 from .predictive_scheduler import PredictiveScheduler, SchedulingDecision
 from .memory_budget import DynamicBudgetController, MemoryPressure, MemoryPressureMonitor
 from .kv_cache import KVBlock, KVCacheManager
+from .quantization import QuantizationManager, QuantizedTensor
 
 __all__ = [
     "ProcessMemory",
@@ -45,4 +46,6 @@ __all__ = [
     "MemoryPressureMonitor",
     "KVBlock",
     "KVCacheManager",
+    "QuantizationManager",
+    "QuantizedTensor",
 ]

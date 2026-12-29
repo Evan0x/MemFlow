@@ -66,6 +66,9 @@ class AdaptivePolicy(EvictionPolicy):
         old = self.reload_costs.get(tensor_id)
         self.reload_costs[tensor_id] = seconds if old is None else old * 0.8 + seconds * 0.2
 
+    def observe_dequantization(self, tensor_id: str, seconds: float) -> None:
+        self.reload_costs[tensor_id] = self.reload_costs.get(tensor_id, 0.0) + seconds
+
     def score(self, tensor_id: str, records: Dict[str, object]) -> float:
         record = records[tensor_id]
         sizes = [r.metadata.logical_size_bytes for r in records.values()]

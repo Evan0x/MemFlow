@@ -17,6 +17,7 @@ from .prefetch import Prefetcher
 from .execution_graph import ExecutionGraph
 from .predictive_scheduler import PredictiveScheduler
 from .kv_cache import KVCacheManager
+from .quantization import QuantizationManager
 
 
 @dataclass(frozen=True)
@@ -35,11 +36,15 @@ class GPT2Adapter:
 
     def __init__(self, config, checkpoint: Path, storage: TensorStorage, budget_bytes: int,
                  policy="fifo", prefetch_depth: int = 0, use_kv_cache: bool = False,
-                 kv_block_size: int = 16, kv_budget_bytes: Optional[int] = None):
+                 kv_block_size: int = 16, kv_budget_bytes: Optional[int] = None,
+                 quantization_policy="fp32", computation_dtype: torch.dtype = torch.float32):
         self.config = config
         self.storage = storage
         self._checkpoint = str(checkpoint)
         self.memory_manager = MemoryManager(budget_bytes, storage=storage, policy=policy)
+        self.quantization = QuantizationManager(storage, self.memory_manager)
+        self.quantization_policy = quantization_policy
+        self.computation_dtype = computation_dtype
         self._ids: Dict[str, str] = {}
         self._blocks = int(config.n_layer)
         self._ingest_checkpoint()
@@ -58,7 +63,8 @@ class GPT2Adapter:
                         budget_bytes: int = 256 * 1024 * 1024, policy="fifo",
                         prefetch_depth: int = 0, cache_dir: Optional[str] = None,
                         use_kv_cache: bool = False, kv_block_size: int = 16,
-                        kv_budget_bytes: Optional[int] = None):
+                        kv_budget_bytes: Optional[int] = None, quantization_policy="fp32",
+                        computation_dtype: torch.dtype = torch.float32):
         """Download/read a public GPT-2 config and safetensors checkpoint."""
         try:
             from huggingface_hub import hf_hub_download
@@ -69,7 +75,14 @@ class GPT2Adapter:
         checkpoint = hf_hub_download(model_id, "model.safetensors", cache_dir=cache_dir)
         config = AutoConfig.from_pretrained(config_path)
         return cls(config, Path(checkpoint), storage or TensorStorage(), budget_bytes, policy, prefetch_depth,
-                   use_kv_cache, kv_block_size, kv_budget_bytes)
+                   use_kv_cache, kv_block_size, kv_budget_bytes, quantization_policy, computation_dtype)
+
+    def _representation(self, key: str) -> str:
+        if isinstance(self.quantization_policy, dict):
+            return self.quantization_policy.get(key, self.quantization_policy.get("default", "fp32"))
+        if self.quantization_policy == "int8" and ("ln_" in key or key.endswith("wte.weight") or key.endswith("wpe.weight") or key == "lm_head.weight"):
+            return "fp16"
+        return self.quantization_policy
 
     def _ingest_checkpoint(self) -> None:
         with safe_open(self._checkpoint, framework="pt", device="cpu") as source:
@@ -79,12 +92,12 @@ class GPT2Adapter:
             if missing:
                 raise ValueError(f"checkpoint is missing GPT-2 tensors: {missing[:3]}")
             for key in required:
-                if key == "lm_head.weight" and key not in keys:
+                if key == "lm_head.weight":
                     self._ids[key] = self._ids["transformer.wte.weight"]
                     continue
-                tensor_id = self.storage.save(source.get_tensor(key))
-                self.memory_manager.register_offloaded(tensor_id)
-                self._ids[key] = tensor_id
+                item = self.quantization.save(source.get_tensor(key), self._representation(key))
+                self.memory_manager.register_offloaded(item.tensor_id)
+                self._ids[key] = item.tensor_id
         if hasattr(self.memory_manager.policy, "set_execution_order"):
             self.memory_manager.policy.set_execution_order(list(self._ids.values()))
 
@@ -102,7 +115,7 @@ class GPT2Adapter:
         return keys
 
     def _tensor(self, key: str) -> torch.Tensor:
-        return self.memory_manager.retrieve(self._ids[key])
+        return self.quantization.materialize(self._ids[key], self.computation_dtype)
 
     def _build_graph(self) -> ExecutionGraph:
         graph = ExecutionGraph()

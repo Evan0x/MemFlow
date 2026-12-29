@@ -39,9 +39,10 @@ class PredictiveScheduler:
 
     def estimate_load_seconds(self, tensor_id: str) -> float:
         size = self.manager.records[tensor_id].metadata.logical_size_bytes
+        dequant = self.manager.records[tensor_id].dequantization_seconds
         stats = self.manager.storage.stats
         throughput = stats.bytes_read / stats.io_duration_seconds if stats.io_duration_seconds > 0 else 0
-        return size / throughput if throughput > 0 else 0.0
+        return (size / throughput if throughput > 0 else 0.0) + dequant
 
     def prepare(self, position: int) -> None:
         """Schedule predicted requirements; silently falls back to reactive loading."""

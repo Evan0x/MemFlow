@@ -26,6 +26,9 @@ class TensorRecord:
     last_access_time: Optional[datetime] = None
     pin_count: int = 0
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    storage_dtype: Optional[str] = None
+    computation_dtype: Optional[str] = None
+    dequantization_seconds: float = 0.0
 
     @property
     def resident(self) -> bool:

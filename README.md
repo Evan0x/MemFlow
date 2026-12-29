@@ -72,6 +72,11 @@ KV-cache management is opt-in and documented in [docs/kv_cache.md](docs/kv_cache
 Full-context GPT-2 inference remains the default; `--kv-cache` enables the
 incremental block-based cache.
 
+Optional FP32/FP16/INT8 storage representations are documented in
+[docs/quantization.md](docs/quantization.md). Quantized storage does not imply
+faster computation because dequantization and temporary allocations are
+measured separately.
+
 For conceptual comparisons with Accelerate, FlexGen, DeepSpeed ZeRO-Inference,
 and llama.cpp, see [docs/comparison.md](docs/comparison.md). No cross-runtime
 performance claim is made without matched local measurements.
