@@ -1,7 +1,7 @@
 # MemFlow
 
-MemFlow Phase 1 provides a small Python package for inspecting PyTorch tensors
-and reporting process memory usage.
+MemFlow provides small Python utilities for inspecting tensors, storing them
+on disk, and managing a budgeted resident tensor cache.
 
 Tensor metadata reports both logical size (`numel * element_size`) and the
 underlying storage size, which can differ for tensor views.
@@ -28,5 +28,12 @@ python -m memflow.storage_example
 # or: memflow-storage-example
 ```
 
-This phase intentionally does not include storage, eviction, prefetching, or
-model execution.
+Run the Phase 3 memory manager example with:
+
+```bash
+python -m memflow.memory_example
+# or: memflow-memory-example
+```
+
+Advanced eviction policies, prefetching, and model execution are intentionally
+out of scope.
