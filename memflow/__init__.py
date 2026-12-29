@@ -1,4 +1,4 @@
-"""Phase 1 tensor and process memory inspection utilities."""
+"""Public API for MemFlow tensor storage and CPU memory-constrained inference."""
 
 from .metadata import TensorMetadata
 from .profiler import ProcessMemory, process_memory

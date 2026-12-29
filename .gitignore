@@ -18,3 +18,9 @@ __pycache__/
 *.safetensors
 *.pt
 *.pth
+models/
+checkpoints/
+tensor-storage/
+benchmark-results/
+results/
+*.jsonl

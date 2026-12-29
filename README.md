@@ -1,10 +1,23 @@
 # MemFlow
 
-MemFlow provides small Python utilities for inspecting tensors, storing them
-on disk, and managing a budgeted resident tensor cache.
+MemFlow is a focused Python package for running CPU tensor workloads when a complete model or tensor set should not remain resident in RAM. It stores tensors as safe, disk-backed `safetensors`, enforces a configurable resident memory budget, and loads parameters on demand.
 
-Tensor metadata reports both logical size (`numel * element_size`) and the
-underlying storage size, which can differ for tensor views.
+## Problem
+
+Model parameters can exceed application memory even when only a small portion is needed at one time. MemFlow separates durable tensor storage from the resident cache, then uses pluggable eviction and optional background prefetching for supported sequential workloads.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CLI[Argparse CLI] --> Exec[LayerExecutor / GPT2Adapter]
+    Exec --> MM[MemoryManager]
+    MM --> Policy[FIFO / LRU / LFU / AdaptivePolicy]
+    MM --> PF[Prefetcher]
+    MM --> Store[TensorStorage]
+    Store --> Disk[(Local safetensors + index.json)]
+    MM --> RSS[Process RSS profiler]
+```
 
 ## Installation
 
@@ -12,51 +25,48 @@ underlying storage size, which can differ for tensor views.
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
+python -m pip install -e '.[all]'  # GPT-2 and chart support
 ```
 
-## Run the example
+## Quick start
 
 ```bash
-python -m memflow.example
-# or: memflow-example
+memflow profile
+memflow infer "MemFlow is" --budget-bytes 268435456 --policy adaptive --prefetch-depth 2
+memflow benchmark --output-dir benchmark-results --model-size tiny --budget-bytes 65536
 ```
 
-Run the Phase 2 storage example with:
+Direct API use:
 
-```bash
-python -m memflow.storage_example
-# or: memflow-storage-example
+```python
+from memflow import MemoryManager, TensorStorage
+
+manager = MemoryManager(64 * 1024 * 1024, TensorStorage("tensor-storage"), policy="lru")
+tensor_id = manager.register(tensor)
+value = manager.retrieve(tensor_id)
+manager.release(tensor_id)
 ```
 
-Run the Phase 3 memory manager example with:
+## Memory algorithms
 
-```bash
-python -m memflow.memory_example
-# or: memflow-memory-example
-```
+FIFO evicts the oldest resident tensor; LRU evicts the least recently accessed; LFU evicts the least frequently accessed. `AdaptivePolicy` scores normalized frequency, measured reload cost, execution-order urgency, and tensor size. Pinned tensors are never eviction candidates. Prefetching is optional and bounded by configured depth and cache capacity.
 
-Advanced eviction policies, prefetching, and model execution are intentionally
-out of scope.
+See [docs/architecture.md](docs/architecture.md), [docs/adaptive_policy.md](docs/adaptive_policy.md), and [docs/gpt2_integration.md](docs/gpt2_integration.md).
 
-The memory manager accepts `policy="fifo"`, `policy="lru"`, `policy="lfu"`, or
-`policy="adaptive"`. Adaptive behavior is experimental and is not claimed to
-be superior without benchmark results; see `docs/adaptive_policy.md`.
+## Benchmark results
 
-Run the Phase 5 execution example with `python -m memflow.execution_example`.
-The cache budget covers managed layer parameters only; activations, temporary
-tensors, and PyTorch/runtime overhead are excluded.
+No benchmark results are committed to this release. Run the benchmark command on the target machine to produce actual CSV, JSON, and PNG measurements. Logical storage-layer byte counters do not prove physical SSD reads because the OS may serve data from cache. Use [docs/benchmark_report.md](docs/benchmark_report.md) and [docs/technical_report.md](docs/technical_report.md) for reporting.
 
-Prefetching can be enabled with `executor.configure_prefetch(depth=2,
-enabled=True)`. Call `executor.close()` when finished to shut down workers.
+## Hardware requirements
 
-Run the reproducible benchmark suite with:
+MemFlow currently targets CPU execution. Required RAM depends on activations and the cache budget; disk space must hold checkpoints and tensor files. GPT-2 weights require network access on first use unless already cached locally.
 
-```bash
-python -m memflow.benchmark --output-dir benchmark-results
-```
+## Limitations
 
-It exports measured CSV/JSON data and charts. See `docs/benchmark_report.md`.
+GPT-2 is the only real Transformer architecture supported. Generation recomputes the prompt each step and does not retain a KV cache. Cache budgets cover managed parameters only; activations, KV state, and Python/PyTorch runtime overhead are excluded. The adaptive policy is experimental and has not been claimed superior without benchmark evidence. GPU execution, universal model compatibility, and cloud infrastructure are not implemented.
 
-GPT-2 integration and generation are documented in
-`docs/gpt2_integration.md`. It supports local/Hugging Face safetensors
-checkpoints and reports generation timing and process memory.
+## Future development
+
+Future work may include KV-cache management, broader architecture adapters, activation-aware budgeting, stronger workloads, and evidence-based policy tuning. These are outside version 0.1.0.
+
+See [RELEASE_NOTES.md](RELEASE_NOTES.md) and [LICENSE](LICENSE).

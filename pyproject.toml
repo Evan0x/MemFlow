@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "memflow"
 version = "0.1.0"
-description = "Minimal tensor and process memory inspection utilities."
+description = "Disk-backed, budgeted tensor memory management for CPU inference."
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
@@ -13,17 +13,15 @@ dependencies = [
     "psutil",
     "safetensors",
     "numpy",
-    "transformers",
-    "matplotlib",
 ]
 
+[project.optional-dependencies]
+gpt2 = ["transformers>=4.40", "huggingface-hub>=0.20"]
+benchmark = ["matplotlib>=3.7"]
+all = ["transformers>=4.40", "huggingface-hub>=0.20", "matplotlib>=3.7"]
+
 [project.scripts]
-memflow-example = "memflow.example:main"
-memflow-storage-example = "memflow.storage_example:main"
-memflow-memory-example = "memflow.memory_example:main"
-memflow-execution-example = "memflow.execution_example:main"
-memflow-gpt2 = "memflow.gpt2_example:main"
-memflow-benchmark = "memflow.benchmark:main"
+memflow = "memflow.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["memflow*"]
