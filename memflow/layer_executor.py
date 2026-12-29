@@ -41,7 +41,7 @@ class LayerExecutor:
     }
 
     def __init__(self, model: nn.Sequential, storage: TensorStorage, budget_bytes: int,
-                 policy: str = "fifo"):
+                 policy="fifo"):
         self.storage = storage
         self.memory_manager = MemoryManager(budget_bytes, storage=storage, policy=policy)
         self._layers: List[_Layer] = []
@@ -65,6 +65,10 @@ class LayerExecutor:
             else:
                 raise TypeError(f"unsupported layer: {type(layer).__name__}")
         self.prefetcher = Prefetcher(self.memory_manager, depth=0, enabled=False)
+        if hasattr(self.memory_manager.policy, "set_execution_order"):
+            order = [item for layer in self._layers if layer.kind == "linear"
+                     for item in ([layer.weight_id, layer.bias_id] if layer.bias_id else [layer.weight_id])]
+            self.memory_manager.policy.set_execution_order(order)
 
     def configure_prefetch(self, depth: int = 1, enabled: bool = True) -> None:
         self.prefetcher.close()
@@ -103,6 +107,8 @@ class LayerExecutor:
             self.last_stats.append(LayerExecutionStats(
                 index, layer.kind, loading_seconds, time.perf_counter() - compute_started,
                 self.memory_manager.managed_bytes))
+            self.prefetcher.adapt(self.memory_manager.budget_bytes - self.memory_manager.managed_bytes,
+                                  loading_seconds, time.perf_counter() - compute_started)
             upcoming = []
             for next_layer in self._layers[index + 1:index + 1 + self.prefetcher.depth]:
                 if next_layer.kind == "linear":

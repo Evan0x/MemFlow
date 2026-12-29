@@ -28,6 +28,7 @@ class Prefetcher:
         self._futures: Dict[str, Future] = {}
         self._lock = RLock()
         self._stats = PrefetchStats()
+        self._configured_depth = depth
 
     @property
     def stats(self) -> PrefetchStats:
@@ -43,6 +44,15 @@ class Prefetcher:
                 if not self.manager.reserve_for_prefetch(tensor_id):
                     continue
                 self._futures[tensor_id] = self._executor.submit(self._load, tensor_id)
+
+    def adapt(self, available_bytes: int, io_seconds: float, compute_seconds: float) -> None:
+        """Adjust depth conservatively from observed slack and overlap."""
+        if not self.enabled or self._configured_depth == 0:
+            return
+        if io_seconds > compute_seconds * 1.25 and available_bytes > 0:
+            self.depth = min(self._configured_depth, self.depth + 1)
+        elif io_seconds < compute_seconds * 0.5 or available_bytes < 1:
+            self.depth = max(1, self.depth - 1)
 
     def wait(self, tensor_id: str) -> None:
         with self._lock:

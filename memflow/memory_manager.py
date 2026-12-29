@@ -8,6 +8,7 @@ from typing import Deque, Dict, Iterator, Optional, Union
 from threading import RLock
 
 import torch
+import time
 
 from .metadata import TensorMetadata
 from .profiler import ProcessMemory, process_memory
@@ -117,13 +118,18 @@ class MemoryManager:
             if size > self.budget_bytes:
                 raise MemoryError(f"tensor requires {size} bytes, larger than budget {self.budget_bytes}")
             self._make_room(size)
+            started = time.perf_counter()
             record.tensor = self.storage.load(tensor_id).materialize()
+            if hasattr(self.policy, "observe_reload"):
+                self.policy.observe_reload(tensor_id, time.perf_counter() - started)
             self.current_managed_bytes += size
             self.peak_managed_bytes = max(self.peak_managed_bytes, self.current_managed_bytes)
             self._fifo.append(tensor_id)
         else:
             self.cache_hits += 1
         record.access_count += 1
+        if hasattr(self.policy, "observe_access"):
+            self.policy.observe_access(tensor_id)
         record.last_access_time = datetime.now(timezone.utc)
         return record.tensor  # type: ignore[return-value]
 

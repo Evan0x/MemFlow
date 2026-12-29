@@ -1,7 +1,8 @@
 """Pluggable, storage-independent tensor eviction policies."""
 
 from abc import ABC, abstractmethod
-from typing import Deque, Dict, Optional
+from typing import Deque, Dict, Optional, Sequence
+from time import monotonic
 
 
 class EvictionPolicy(ABC):
@@ -37,10 +38,56 @@ class LFUPolicy(EvictionPolicy):
                    default=(None, None))[0]
 
 
+class AdaptivePolicy(EvictionPolicy):
+    """Cost-aware policy using frequency, reload cost, urgency, and size."""
+
+    def __init__(self, alpha: float = 1.0, beta: float = 1.0, gamma: float = 1.0,
+                 delta: float = 1.0, epsilon: float = 1e-6):
+        if min(alpha, beta, gamma, delta) < 0 or epsilon <= 0:
+            raise ValueError("coefficients must be non-negative and epsilon positive")
+        self.alpha, self.beta, self.gamma = alpha, beta, gamma
+        self.delta, self.epsilon = delta, epsilon
+        self.reload_costs: Dict[str, float] = {}
+        self.execution_order: Sequence[str] = ()
+        self.decisions = []
+
+    def set_execution_order(self, tensor_ids: Sequence[str]) -> None:
+        self.execution_order = tuple(tensor_ids)
+
+    def observe_reload(self, tensor_id: str, seconds: float) -> None:
+        old = self.reload_costs.get(tensor_id)
+        self.reload_costs[tensor_id] = seconds if old is None else old * 0.8 + seconds * 0.2
+
+    def score(self, tensor_id: str, records: Dict[str, object]) -> float:
+        record = records[tensor_id]
+        sizes = [r.metadata.logical_size_bytes for r in records.values()]
+        max_size = max(sizes, default=1)
+        max_frequency = max((r.access_count for r in records.values()), default=1) or 1
+        max_cost = max(self.reload_costs.values(), default=1e-9)
+        try:
+            position = self.execution_order.index(tensor_id)
+            urgency = 1.0 / (position + 1.0)
+        except ValueError:
+            urgency = 0.0
+        frequency = record.access_count / max_frequency
+        reload_cost = self.reload_costs.get(tensor_id, 0.0) / max_cost
+        normalized_size = record.metadata.logical_size_bytes / max_size
+        return (self.alpha * frequency + self.beta * reload_cost + self.gamma * urgency) / ((normalized_size + self.epsilon) ** self.delta)
+
+    def select_victim(self, records, fifo):
+        candidates = [key for key in records if _eligible(records, key)]
+        if not candidates:
+            return None
+        scored = {key: self.score(key, records) for key in candidates}
+        victim = min(candidates, key=lambda key: scored[key])
+        self.decisions.append({"time": monotonic(), "victim": victim, "scores": scored})
+        return victim
+
+
 def make_policy(policy):
     if isinstance(policy, EvictionPolicy):
         return policy
     try:
-        return {"fifo": FIFOPolicy, "lru": LRUPolicy, "lfu": LFUPolicy}[str(policy).lower()]()
+        return {"fifo": FIFOPolicy, "lru": LRUPolicy, "lfu": LFUPolicy, "adaptive": AdaptivePolicy}[str(policy).lower()]()
     except KeyError as exc:
-        raise ValueError("policy must be 'fifo', 'lru', 'lfu', or an EvictionPolicy") from exc
+        raise ValueError("policy must be 'fifo', 'lru', 'lfu', 'adaptive', or an EvictionPolicy") from exc

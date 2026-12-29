@@ -14,7 +14,7 @@ def main() -> None:
     model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
     inputs = torch.randn(3, 4)
     with tempfile.TemporaryDirectory() as directory:
-        executor = LayerExecutor(model, TensorStorage(directory), budget_bytes=256)
+        executor = LayerExecutor(model, TensorStorage(directory), budget_bytes=256, policy="adaptive")
         executor.configure_prefetch(depth=2, enabled=True)
         with torch.inference_mode():
             normal = model(inputs)

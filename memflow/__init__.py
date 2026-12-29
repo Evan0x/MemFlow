@@ -5,7 +5,7 @@ from .profiler import ProcessMemory, process_memory
 from .tensor_inspection import inspect_tensor
 from .storage import IOStats, LazyTensor, TensorStorage
 from .memory_manager import MemoryManager, TensorRecord
-from .eviction import EvictionPolicy, FIFOPolicy, LRUPolicy, LFUPolicy
+from .eviction import AdaptivePolicy, EvictionPolicy, FIFOPolicy, LRUPolicy, LFUPolicy
 from .layer_executor import LayerExecutionStats, LayerExecutor
 from .prefetch import PrefetchStats, Prefetcher
 
@@ -23,6 +23,7 @@ __all__ = [
     "FIFOPolicy",
     "LRUPolicy",
     "LFUPolicy",
+    "AdaptivePolicy",
     "LayerExecutionStats",
     "LayerExecutor",
     "PrefetchStats",

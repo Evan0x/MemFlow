@@ -38,8 +38,9 @@ python -m memflow.memory_example
 Advanced eviction policies, prefetching, and model execution are intentionally
 out of scope.
 
-The memory manager accepts `policy="fifo"`, `policy="lru"`, or
-`policy="lfu"`.
+The memory manager accepts `policy="fifo"`, `policy="lru"`, `policy="lfu"`, or
+`policy="adaptive"`. Adaptive behavior is experimental and is not claimed to
+be superior without benchmark results; see `docs/adaptive_policy.md`.
 
 Run the Phase 5 execution example with `python -m memflow.execution_example`.
 The cache budget covers managed layer parameters only; activations, temporary
