@@ -10,6 +10,7 @@ from torch.nn import functional as F
 
 from .memory_manager import MemoryManager
 from .storage import TensorStorage
+from .prefetch import Prefetcher
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,11 @@ class LayerExecutor:
                 self._layers.append(_Layer(self._ACTIVATIONS[type(layer)]))
             else:
                 raise TypeError(f"unsupported layer: {type(layer).__name__}")
+        self.prefetcher = Prefetcher(self.memory_manager, depth=0, enabled=False)
+
+    def configure_prefetch(self, depth: int = 1, enabled: bool = True) -> None:
+        self.prefetcher.close()
+        self.prefetcher = Prefetcher(self.memory_manager, depth=depth, enabled=enabled)
 
     def __call__(self, inputs: torch.Tensor) -> torch.Tensor:
         return self.execute(inputs)
@@ -72,6 +78,10 @@ class LayerExecutor:
         output = inputs
         self.last_stats: List[LayerExecutionStats] = []
         for index, layer in enumerate(self._layers):
+            if layer.kind == "linear":
+                self.prefetcher.wait(layer.weight_id)
+                if layer.bias_id:
+                    self.prefetcher.wait(layer.bias_id)
             loading_started = time.perf_counter()
             if layer.kind == "linear":
                 weight = self.memory_manager.retrieve(layer.weight_id)
@@ -93,4 +103,12 @@ class LayerExecutor:
             self.last_stats.append(LayerExecutionStats(
                 index, layer.kind, loading_seconds, time.perf_counter() - compute_started,
                 self.memory_manager.managed_bytes))
+            upcoming = []
+            for next_layer in self._layers[index + 1:index + 1 + self.prefetcher.depth]:
+                if next_layer.kind == "linear":
+                    upcoming.extend([next_layer.weight_id, next_layer.bias_id] if next_layer.bias_id else [next_layer.weight_id])
+            self.prefetcher.schedule(upcoming)
         return output
+
+    def close(self) -> None:
+        self.prefetcher.close()

@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Deque, Dict, Iterator, Optional, Union
+from threading import RLock
 
 import torch
 
@@ -48,6 +49,32 @@ class MemoryManager:
         self.cache_misses = 0
         self.eviction_count = 0
         self.bytes_evicted = 0
+        self._lock = RLock()
+        self._prefetch_reservations: Dict[str, int] = {}
+
+    def is_resident(self, tensor_id: str) -> bool:
+        with self._lock:
+            return self._record(tensor_id).resident
+
+    def reserve_for_prefetch(self, tensor_id: str) -> bool:
+        with self._lock:
+            record = self._record(tensor_id)
+            if record.resident or tensor_id in self._prefetch_reservations:
+                return False
+            size = record.metadata.logical_size_bytes
+            if size > self.budget_bytes or self.current_managed_bytes + sum(self._prefetch_reservations.values()) + size > self.budget_bytes:
+                return False
+            self._prefetch_reservations[tensor_id] = size
+            return True
+
+    def release_prefetch_reservation(self, tensor_id: str) -> None:
+        with self._lock:
+            self._prefetch_reservations.pop(tensor_id, None)
+
+    def prefetch(self, tensor_id: str) -> None:
+        with self._lock:
+            self._prefetch_reservations.pop(tensor_id, None)
+            self.retrieve(tensor_id)
 
     @property
     def managed_bytes(self) -> int:

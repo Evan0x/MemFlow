@@ -15,6 +15,7 @@ def main() -> None:
     inputs = torch.randn(3, 4)
     with tempfile.TemporaryDirectory() as directory:
         executor = LayerExecutor(model, TensorStorage(directory), budget_bytes=256)
+        executor.configure_prefetch(depth=2, enabled=True)
         with torch.inference_mode():
             normal = model(inputs)
         managed = executor(inputs)
@@ -22,6 +23,8 @@ def main() -> None:
         print(f"Managed peak bytes: {executor.memory_manager.peak_managed_bytes}")
         for stats in executor.last_stats:
             print(stats)
+        print(f"Prefetch stats: {executor.prefetcher.stats}")
+        executor.close()
 
 
 if __name__ == "__main__":

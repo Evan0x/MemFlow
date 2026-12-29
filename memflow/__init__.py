@@ -7,6 +7,7 @@ from .storage import IOStats, LazyTensor, TensorStorage
 from .memory_manager import MemoryManager, TensorRecord
 from .eviction import EvictionPolicy, FIFOPolicy, LRUPolicy, LFUPolicy
 from .layer_executor import LayerExecutionStats, LayerExecutor
+from .prefetch import PrefetchStats, Prefetcher
 
 __all__ = [
     "ProcessMemory",
@@ -24,4 +25,6 @@ __all__ = [
     "LFUPolicy",
     "LayerExecutionStats",
     "LayerExecutor",
+    "PrefetchStats",
+    "Prefetcher",
 ]
