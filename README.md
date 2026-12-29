@@ -77,6 +77,9 @@ Optional FP32/FP16/INT8 storage representations are documented in
 faster computation because dequantization and temporary allocations are
 measured separately.
 
+The optional local FastAPI telemetry layer is documented in
+[docs/api.md](docs/api.md) and is installed with `memflow[api]`.
+
 For conceptual comparisons with Accelerate, FlexGen, DeepSpeed ZeRO-Inference,
 and llama.cpp, see [docs/comparison.md](docs/comparison.md). No cross-runtime
 performance claim is made without matched local measurements.

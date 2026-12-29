@@ -213,12 +213,14 @@ class GPT2Adapter:
         self.scheduler.export_json(path)
 
     def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 20,
-                 attention_mask: Optional[torch.Tensor] = None):
+                 attention_mask: Optional[torch.Tensor] = None, stop_event=None):
         """Greedy generation; incremental KV reuse is opt-in."""
         start = time.perf_counter()
         first = None
         result = input_ids
         for step in range(max_new_tokens):
+            if stop_event is not None and stop_event.is_set():
+                break
             current = result if self.kv_cache is None or self.kv_cache.sequence_length == 0 else result[:, -1:]
             current_mask = attention_mask
             if self.kv_cache is not None:
