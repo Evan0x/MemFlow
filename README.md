@@ -21,5 +21,12 @@ python -m memflow.example
 # or: memflow-example
 ```
 
+Run the Phase 2 storage example with:
+
+```bash
+python -m memflow.storage_example
+# or: memflow-storage-example
+```
+
 This phase intentionally does not include storage, eviction, prefetching, or
 model execution.
