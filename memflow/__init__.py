@@ -9,6 +9,8 @@ from .eviction import AdaptivePolicy, EvictionPolicy, FIFOPolicy, LRUPolicy, LFU
 from .layer_executor import LayerExecutionStats, LayerExecutor
 from .prefetch import PrefetchStats, Prefetcher
 from .gpt2 import GPT2Adapter, GenerationMetrics
+from .execution_graph import ExecutionGraph, OperationNode, TensorLifetime
+from .predictive_scheduler import PredictiveScheduler, SchedulingDecision
 
 __all__ = [
     "ProcessMemory",
@@ -31,4 +33,9 @@ __all__ = [
     "Prefetcher",
     "GPT2Adapter",
     "GenerationMetrics",
+    "ExecutionGraph",
+    "OperationNode",
+    "TensorLifetime",
+    "PredictiveScheduler",
+    "SchedulingDecision",
 ]

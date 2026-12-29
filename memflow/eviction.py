@@ -50,9 +50,17 @@ class AdaptivePolicy(EvictionPolicy):
         self.reload_costs: Dict[str, float] = {}
         self.execution_order: Sequence[str] = ()
         self.decisions = []
+        self.lifetimes = {}
+        self.execution_position = 0
 
     def set_execution_order(self, tensor_ids: Sequence[str]) -> None:
         self.execution_order = tuple(tensor_ids)
+
+    def set_lifetimes(self, lifetimes: Dict[str, object]) -> None:
+        self.lifetimes = lifetimes
+
+    def set_execution_position(self, position: int) -> None:
+        self.execution_position = position
 
     def observe_reload(self, tensor_id: str, seconds: float) -> None:
         old = self.reload_costs.get(tensor_id)
@@ -64,11 +72,16 @@ class AdaptivePolicy(EvictionPolicy):
         max_size = max(sizes, default=1)
         max_frequency = max((r.access_count for r in records.values()), default=1) or 1
         max_cost = max(self.reload_costs.values(), default=1e-9)
-        try:
-            position = self.execution_order.index(tensor_id)
-            urgency = 1.0 / (position + 1.0)
-        except ValueError:
-            urgency = 0.0
+        if tensor_id in self.lifetimes:
+            lifetime = self.lifetimes[tensor_id]
+            distance = max(0, lifetime.first_use - self.execution_position)
+            urgency = 1.0 / (distance + 1.0)
+        else:
+            try:
+                position = self.execution_order.index(tensor_id)
+                urgency = 1.0 / (position + 1.0)
+            except ValueError:
+                urgency = 0.0
         frequency = record.access_count / max_frequency
         reload_cost = self.reload_costs.get(tensor_id, 0.0) / max_cost
         normalized_size = record.metadata.logical_size_bytes / max_size

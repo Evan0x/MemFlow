@@ -14,6 +14,8 @@ from .memory_manager import MemoryManager
 from .profiler import ProcessMemory
 from .storage import TensorStorage
 from .prefetch import Prefetcher
+from .execution_graph import ExecutionGraph
+from .predictive_scheduler import PredictiveScheduler
 
 
 @dataclass(frozen=True)
@@ -35,8 +37,13 @@ class GPT2Adapter:
         self._ids: Dict[str, str] = {}
         self._blocks = int(config.n_layer)
         self._ingest_checkpoint()
+        self.execution_graph = self._build_graph()
+        if hasattr(self.memory_manager.policy, "set_lifetimes"):
+            self.memory_manager.policy.set_lifetimes(self.execution_graph.lifetimes)
         self._prefetch_depth = prefetch_depth
         self._prefetcher = Prefetcher(self.memory_manager, depth=prefetch_depth, enabled=prefetch_depth > 0)
+        self.scheduler = PredictiveScheduler(self.execution_graph, self.memory_manager, self._prefetcher,
+                                             lookahead=prefetch_depth, enabled=prefetch_depth > 0)
 
     @classmethod
     def from_pretrained(cls, model_id: str = "gpt2", storage: Optional[TensorStorage] = None,
@@ -86,6 +93,32 @@ class GPT2Adapter:
     def _tensor(self, key: str) -> torch.Tensor:
         return self.memory_manager.retrieve(self._ids[key])
 
+    def _build_graph(self) -> ExecutionGraph:
+        graph = ExecutionGraph()
+        previous = "activation:0"; graph.mark_activation(previous)
+        graph.mark_activation("input_ids"); graph.mark_activation("position_ids")
+        graph.add_operation("token_embedding", "embedding", ["input_ids", self._ids["transformer.wte.weight"]], ["activation:embedding"])
+        graph.add_operation("position_embedding", "embedding", ["position_ids", self._ids["transformer.wpe.weight"]], ["activation:positions"])
+        graph.add_operation("embedding_sum", "add", ["activation:embedding", "activation:positions"], ["activation:0"])
+        graph.mark_activation("activation:embedding"); graph.mark_activation("activation:positions")
+        graph.mark_weight(self._ids["transformer.wte.weight"]); graph.mark_weight(self._ids["transformer.wpe.weight"])
+        for index in range(self._blocks):
+            prefix = f"transformer.h.{index}"
+            keys = [f"{prefix}.{suffix}" for suffix in (
+                "ln_1.weight", "ln_1.bias", "attn.c_attn.weight", "attn.c_attn.bias",
+                "attn.c_proj.weight", "attn.c_proj.bias", "ln_2.weight", "ln_2.bias",
+                "mlp.c_fc.weight", "mlp.c_fc.bias", "mlp.c_proj.weight", "mlp.c_proj.bias")]
+            for key in keys: graph.mark_weight(self._ids[key])
+            output = f"activation:{index + 1}"
+            graph.add_operation(f"block:{index}", "transformer_block", [previous, *[self._ids[key] for key in keys]], [output])
+            graph.mark_activation(output); previous = output
+        graph.add_operation("final_norm", "layer_norm", [previous, self._ids["transformer.ln_f.weight"], self._ids["transformer.ln_f.bias"]], ["activation:final"])
+        graph.add_operation("lm_head", "linear_tied", ["activation:final", self._ids["lm_head.weight"]], ["logits"])
+        graph.mark_activation("activation:final"); graph.mark_activation("logits")
+        graph.mark_weight(self._ids["transformer.ln_f.weight"]); graph.mark_weight(self._ids["transformer.ln_f.bias"])
+        graph.mark_weight(self._ids["lm_head.weight"])
+        return graph.finalize()
+
     def _release(self, keys: Sequence[str]) -> None:
         for key in keys:
             self.memory_manager.release(self._ids[key])
@@ -100,14 +133,17 @@ class GPT2Adapter:
             hidden = hidden + F.embedding(positions, self._tensor("transformer.wpe.weight"))
             self.memory_manager.release(self._ids["transformer.wpe.weight"])
             for i in range(self._blocks):
+                if hasattr(self.memory_manager.policy, "set_execution_position"):
+                    self.memory_manager.policy.set_execution_position(i)
                 prefix = f"transformer.h.{i}"
                 keys = [f"{prefix}.ln_1.weight", f"{prefix}.ln_1.bias", f"{prefix}.attn.c_attn.weight",
                         f"{prefix}.attn.c_attn.bias", f"{prefix}.attn.c_proj.weight", f"{prefix}.attn.c_proj.bias",
                         f"{prefix}.ln_2.weight", f"{prefix}.ln_2.bias", f"{prefix}.mlp.c_fc.weight",
                         f"{prefix}.mlp.c_fc.bias", f"{prefix}.mlp.c_proj.weight", f"{prefix}.mlp.c_proj.bias"]
                 for key in keys:
-                    self._prefetcher.wait(self._ids[key])
+                    self.scheduler.wait(self._ids[key])
                 p = {key: self._tensor(key) for key in keys}
+                self.scheduler.prepare(i + 3)
                 norm = F.layer_norm(hidden, (self.config.n_embd,), p[keys[0]], p[keys[1]], self.config.layer_norm_epsilon)
                 qkv = F.linear(norm, p[keys[2]].T, p[keys[3]]).split(self.config.n_embd, dim=-1)
                 q, k, v = [x.view(batch, sequence, self.config.n_head, -1).transpose(1, 2) for x in qkv]
@@ -123,11 +159,8 @@ class GPT2Adapter:
                 mlp = F.gelu(F.linear(norm, p[keys[8]].T, p[keys[9]]), approximate="tanh")
                 hidden = hidden + F.linear(mlp, p[keys[10]].T, p[keys[11]])
                 self._release(keys)
-                if i + 1 < self._blocks:
-                    next_prefix = f"transformer.h.{i + 1}"
-                    next_keys = [f"{next_prefix}.ln_1.weight", f"{next_prefix}.ln_1.bias",
-                                 f"{next_prefix}.attn.c_attn.weight", f"{next_prefix}.attn.c_attn.bias"]
-                    self._prefetcher.schedule(self._ids[key] for key in next_keys)
+                self.scheduler.revise(i, 0.0, 0.0)
+                self.scheduler.evict_expired(i + 3)
             final = F.layer_norm(hidden, (self.config.n_embd,), self._tensor("transformer.ln_f.weight"),
                                  self._tensor("transformer.ln_f.bias"), self.config.layer_norm_epsilon)
             self._release(["transformer.ln_f.weight", "transformer.ln_f.bias"])
@@ -137,6 +170,12 @@ class GPT2Adapter:
 
     def close(self) -> None:
         self._prefetcher.close()
+
+    def export_execution_plan(self, path: str) -> None:
+        self.execution_graph.export_json(path)
+
+    def export_schedule(self, path: str) -> None:
+        self.scheduler.export_json(path)
 
     def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 20,
                  attention_mask: Optional[torch.Tensor] = None):

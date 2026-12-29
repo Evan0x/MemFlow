@@ -56,6 +56,14 @@ FIFO evicts the oldest resident tensor; LRU evicts the least recently accessed; 
 
 See [docs/architecture.md](docs/architecture.md), [docs/adaptive_policy.md](docs/adaptive_policy.md), and [docs/gpt2_integration.md](docs/gpt2_integration.md).
 
+Execution graph and tensor lifetime planning are described in
+[docs/execution_graph.md](docs/execution_graph.md). Supported executors can
+export a plan as JSON with `export_execution_plan(path)`.
+
+Predictive scheduling and its fallback behavior are documented in
+[docs/predictive_scheduling.md](docs/predictive_scheduling.md). Schedules can be
+exported with `export_schedule(path)`.
+
 For conceptual comparisons with Accelerate, FlexGen, DeepSpeed ZeRO-Inference,
 and llama.cpp, see [docs/comparison.md](docs/comparison.md). No cross-runtime
 performance claim is made without matched local measurements.

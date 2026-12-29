@@ -11,6 +11,8 @@ from torch.nn import functional as F
 from .memory_manager import MemoryManager
 from .storage import TensorStorage
 from .prefetch import Prefetcher
+from .execution_graph import ExecutionGraph
+from .predictive_scheduler import PredictiveScheduler
 
 
 @dataclass(frozen=True)
@@ -64,15 +66,22 @@ class LayerExecutor:
                 self._layers.append(_Layer(self._ACTIVATIONS[type(layer)]))
             else:
                 raise TypeError(f"unsupported layer: {type(layer).__name__}")
+        self.execution_graph = self._build_graph()
         self.prefetcher = Prefetcher(self.memory_manager, depth=0, enabled=False)
+        self.scheduler = PredictiveScheduler(self.execution_graph, self.memory_manager, self.prefetcher,
+                                             lookahead=0, enabled=False)
         if hasattr(self.memory_manager.policy, "set_execution_order"):
             order = [item for layer in self._layers if layer.kind == "linear"
                      for item in ([layer.weight_id, layer.bias_id] if layer.bias_id else [layer.weight_id])]
             self.memory_manager.policy.set_execution_order(order)
+            if hasattr(self.memory_manager.policy, "set_lifetimes"):
+                self.memory_manager.policy.set_lifetimes(self.execution_graph.lifetimes)
 
     def configure_prefetch(self, depth: int = 1, enabled: bool = True) -> None:
         self.prefetcher.close()
         self.prefetcher = Prefetcher(self.memory_manager, depth=depth, enabled=enabled)
+        self.scheduler = PredictiveScheduler(self.execution_graph, self.memory_manager, self.prefetcher,
+                                             lookahead=depth, enabled=enabled)
 
     def __call__(self, inputs: torch.Tensor) -> torch.Tensor:
         return self.execute(inputs)
@@ -82,16 +91,19 @@ class LayerExecutor:
         output = inputs
         self.last_stats: List[LayerExecutionStats] = []
         for index, layer in enumerate(self._layers):
+            if hasattr(self.memory_manager.policy, "set_execution_position"):
+                self.memory_manager.policy.set_execution_position(index)
+            self.scheduler.prepare(index)
             if layer.kind == "linear":
-                self.prefetcher.wait(layer.weight_id)
+                self.scheduler.wait(layer.weight_id)
                 if layer.bias_id:
-                    self.prefetcher.wait(layer.bias_id)
+                    self.scheduler.wait(layer.bias_id)
             loading_started = time.perf_counter()
             if layer.kind == "linear":
                 weight = self.memory_manager.retrieve(layer.weight_id)
                 bias = self.memory_manager.retrieve(layer.bias_id) if layer.bias_id else None
                 loading_seconds = time.perf_counter() - loading_started
-                self._schedule_upcoming(index)
+                self.scheduler.prepare(index)
                 compute_started = time.perf_counter()
                 try:
                     with torch.inference_mode():
@@ -110,14 +122,30 @@ class LayerExecutor:
                 self.memory_manager.managed_bytes))
             self.prefetcher.adapt(self.memory_manager.budget_bytes - self.memory_manager.managed_bytes,
                                   loading_seconds, time.perf_counter() - compute_started)
+            self.scheduler.revise(index, time.perf_counter() - compute_started, loading_seconds)
+            self.scheduler.evict_expired(index)
         return output
 
-    def _schedule_upcoming(self, index: int) -> None:
-        upcoming = []
-        for next_layer in self._layers[index + 1:index + 1 + self.prefetcher.depth]:
-            if next_layer.kind == "linear":
-                upcoming.extend([next_layer.weight_id, next_layer.bias_id] if next_layer.bias_id else [next_layer.weight_id])
-        self.prefetcher.schedule(upcoming)
+    def _build_graph(self) -> ExecutionGraph:
+        graph = ExecutionGraph()
+        previous = "activation:0"
+        graph.mark_activation(previous)
+        for index, layer in enumerate(self._layers):
+            output = f"activation:{index + 1}"
+            inputs = [previous]
+            if layer.kind == "linear":
+                inputs.extend([layer.weight_id] + ([layer.bias_id] if layer.bias_id else []))
+                for tensor_id in inputs[1:]: graph.mark_weight(tensor_id)
+            graph.add_operation(f"layer:{index}", layer.kind, inputs, [output])
+            graph.mark_activation(output)
+            previous = output
+        return graph.finalize()
+
+    def export_execution_plan(self, path: str) -> None:
+        self.execution_graph.export_json(path)
+
+    def export_schedule(self, path: str) -> None:
+        self.scheduler.export_json(path)
 
     def close(self) -> None:
         self.prefetcher.close()
