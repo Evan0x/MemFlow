@@ -1,0 +1,96 @@
+"""Memory-constrained sequential model execution."""
+
+import time
+from dataclasses import dataclass
+from typing import Dict, List
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from .memory_manager import MemoryManager
+from .storage import TensorStorage
+
+
+@dataclass(frozen=True)
+class LayerExecutionStats:
+    layer_index: int
+    layer_type: str
+    loading_seconds: float
+    computation_seconds: float
+    managed_bytes: int
+
+
+@dataclass(frozen=True)
+class _Layer:
+    kind: str
+    weight_id: str = ""
+    bias_id: str = ""
+
+
+class LayerExecutor:
+    """Execute supported sequential layers while loading weights on demand.
+
+    The cache budget covers managed layer parameters only. It explicitly
+    excludes activations, temporary tensors, and PyTorch/runtime overhead.
+    """
+
+    _ACTIVATIONS: Dict[type, str] = {
+        nn.ReLU: "relu", nn.GELU: "gelu", nn.Sigmoid: "sigmoid", nn.Tanh: "tanh"
+    }
+
+    def __init__(self, model: nn.Sequential, storage: TensorStorage, budget_bytes: int,
+                 policy: str = "fifo"):
+        self.storage = storage
+        self.memory_manager = MemoryManager(budget_bytes, storage=storage, policy=policy)
+        self._layers: List[_Layer] = []
+        for layer in model:
+            if isinstance(layer, nn.Linear):
+                layer_bytes = layer.weight.numel() * layer.weight.element_size()
+                if layer.bias is not None:
+                    layer_bytes += layer.bias.numel() * layer.bias.element_size()
+                if layer_bytes > budget_bytes:
+                    raise MemoryError(
+                        f"layer requires {layer_bytes} parameter bytes, larger than budget {budget_bytes}"
+                    )
+                weight_id = storage.save(layer.weight.detach().cpu())
+                bias_id = storage.save(layer.bias.detach().cpu()) if layer.bias is not None else ""
+                self.memory_manager.register_offloaded(weight_id)
+                if bias_id:
+                    self.memory_manager.register_offloaded(bias_id)
+                self._layers.append(_Layer("linear", weight_id, bias_id))
+            elif type(layer) in self._ACTIVATIONS:
+                self._layers.append(_Layer(self._ACTIVATIONS[type(layer)]))
+            else:
+                raise TypeError(f"unsupported layer: {type(layer).__name__}")
+
+    def __call__(self, inputs: torch.Tensor) -> torch.Tensor:
+        return self.execute(inputs)
+
+    def execute(self, inputs: torch.Tensor) -> torch.Tensor:
+        """Run all layers in their original order and return the output."""
+        output = inputs
+        self.last_stats: List[LayerExecutionStats] = []
+        for index, layer in enumerate(self._layers):
+            loading_started = time.perf_counter()
+            if layer.kind == "linear":
+                weight = self.memory_manager.retrieve(layer.weight_id)
+                bias = self.memory_manager.retrieve(layer.bias_id) if layer.bias_id else None
+                loading_seconds = time.perf_counter() - loading_started
+                compute_started = time.perf_counter()
+                try:
+                    with torch.inference_mode():
+                        output = F.linear(output, weight, bias)
+                finally:
+                    if bias is not None:
+                        self.memory_manager.release(layer.bias_id)
+                    self.memory_manager.release(layer.weight_id)
+            else:
+                loading_seconds = time.perf_counter() - loading_started
+                compute_started = time.perf_counter()
+                with torch.inference_mode():
+                    output = getattr(F, layer.kind)(output)
+            self.last_stats.append(LayerExecutionStats(
+                index, layer.kind, loading_seconds, time.perf_counter() - compute_started,
+                self.memory_manager.managed_bytes))
+        return output

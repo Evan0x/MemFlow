@@ -72,6 +72,15 @@ class MemoryManager:
         self.peak_managed_bytes = max(self.peak_managed_bytes, self.current_managed_bytes)
         return tensor_id
 
+    def register_offloaded(self, tensor_id: str) -> None:
+        """Register an existing storage entry without materializing it."""
+        if tensor_id in self._records:
+            return
+        metadata = self.storage.load(tensor_id).metadata
+        if metadata.logical_size_bytes > self.budget_bytes:
+            raise MemoryError(f"tensor requires {metadata.logical_size_bytes} bytes, larger than budget {self.budget_bytes}")
+        self._records[tensor_id] = TensorRecord(metadata=metadata)
+
     def retrieve(self, tensor_id: str) -> torch.Tensor:
         """Return a resident tensor, loading it from disk when offloaded."""
         record = self._record(tensor_id)

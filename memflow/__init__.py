@@ -6,6 +6,7 @@ from .tensor_inspection import inspect_tensor
 from .storage import IOStats, LazyTensor, TensorStorage
 from .memory_manager import MemoryManager, TensorRecord
 from .eviction import EvictionPolicy, FIFOPolicy, LRUPolicy, LFUPolicy
+from .layer_executor import LayerExecutionStats, LayerExecutor
 
 __all__ = [
     "ProcessMemory",
@@ -21,4 +22,6 @@ __all__ = [
     "FIFOPolicy",
     "LRUPolicy",
     "LFUPolicy",
+    "LayerExecutionStats",
+    "LayerExecutor",
 ]

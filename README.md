@@ -40,3 +40,7 @@ out of scope.
 
 The memory manager accepts `policy="fifo"`, `policy="lru"`, or
 `policy="lfu"`.
+
+Run the Phase 5 execution example with `python -m memflow.execution_example`.
+The cache budget covers managed layer parameters only; activations, temporary
+tensors, and PyTorch/runtime overhead are excluded.
