@@ -68,6 +68,10 @@ Dynamic fixed/adaptive cache budgets are documented in
 [docs/dynamic_budget.md](docs/dynamic_budget.md). Budget monitoring is
 best-effort and does not guarantee prevention of operating-system OOM events.
 
+KV-cache management is opt-in and documented in [docs/kv_cache.md](docs/kv_cache.md).
+Full-context GPT-2 inference remains the default; `--kv-cache` enables the
+incremental block-based cache.
+
 For conceptual comparisons with Accelerate, FlexGen, DeepSpeed ZeRO-Inference,
 and llama.cpp, see [docs/comparison.md](docs/comparison.md). No cross-runtime
 performance claim is made without matched local measurements.

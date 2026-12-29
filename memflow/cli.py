@@ -26,7 +26,9 @@ def _inference(args):
     from .gpt2 import GPT2Adapter
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     adapter = GPT2Adapter.from_pretrained(args.model, budget_bytes=args.budget_bytes,
-                                          policy=args.policy, prefetch_depth=args.prefetch_depth)
+                                          policy=args.policy, prefetch_depth=args.prefetch_depth,
+                                          use_kv_cache=args.kv_cache, kv_block_size=args.kv_block_size,
+                                          kv_budget_bytes=args.kv_budget_bytes)
     try:
         inputs = tokenizer(args.prompt, return_tensors="pt")["input_ids"]
         output, metrics = adapter.generate(inputs, args.max_new_tokens)
@@ -46,6 +48,9 @@ def build_parser():
     inference.add_argument("--budget-bytes", type=int, default=256 * 1024 * 1024)
     inference.add_argument("--policy", choices=["fifo", "lru", "lfu", "adaptive"], default="adaptive")
     inference.add_argument("--prefetch-depth", type=int, default=0); inference.add_argument("--max-new-tokens", type=int, default=20)
+    inference.add_argument("--kv-cache", action="store_true", help="enable incremental disk-backed KV reuse")
+    inference.add_argument("--kv-block-size", type=int, default=16)
+    inference.add_argument("--kv-budget-bytes", type=int, default=None)
     inference.set_defaults(function=_inference)
     benchmark = commands.add_parser("benchmark", help="run isolated performance benchmarks")
     benchmark.add_argument("--output-dir", default="benchmark-results"); benchmark.add_argument("--model-size", choices=["tiny", "small", "base"], default="tiny")

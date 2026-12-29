@@ -16,6 +16,7 @@ from .storage import TensorStorage
 from .prefetch import Prefetcher
 from .execution_graph import ExecutionGraph
 from .predictive_scheduler import PredictiveScheduler
+from .kv_cache import KVCacheManager
 
 
 @dataclass(frozen=True)
@@ -23,13 +24,18 @@ class GenerationMetrics:
     time_to_first_token: float
     tokens_per_second: float
     process_memory: ProcessMemory
+    kv_logical_bytes: int = 0
+    kv_resident_bytes: int = 0
+    kv_offloaded_bytes: int = 0
+    kv_retrieval_seconds: float = 0.0
 
 
 class GPT2Adapter:
     """Stream a GPT-2 checkpoint into MemFlow without retaining model weights."""
 
     def __init__(self, config, checkpoint: Path, storage: TensorStorage, budget_bytes: int,
-                 policy="fifo", prefetch_depth: int = 0):
+                 policy="fifo", prefetch_depth: int = 0, use_kv_cache: bool = False,
+                 kv_block_size: int = 16, kv_budget_bytes: Optional[int] = None):
         self.config = config
         self.storage = storage
         self._checkpoint = str(checkpoint)
@@ -44,11 +50,15 @@ class GPT2Adapter:
         self._prefetcher = Prefetcher(self.memory_manager, depth=prefetch_depth, enabled=prefetch_depth > 0)
         self.scheduler = PredictiveScheduler(self.execution_graph, self.memory_manager, self._prefetcher,
                                              lookahead=prefetch_depth, enabled=prefetch_depth > 0)
+        self.kv_cache = (KVCacheManager(storage, kv_budget_bytes or budget_bytes, kv_block_size,
+                                        "lru", self.memory_manager) if use_kv_cache else None)
 
     @classmethod
     def from_pretrained(cls, model_id: str = "gpt2", storage: Optional[TensorStorage] = None,
                         budget_bytes: int = 256 * 1024 * 1024, policy="fifo",
-                        prefetch_depth: int = 0, cache_dir: Optional[str] = None):
+                        prefetch_depth: int = 0, cache_dir: Optional[str] = None,
+                        use_kv_cache: bool = False, kv_block_size: int = 16,
+                        kv_budget_bytes: Optional[int] = None):
         """Download/read a public GPT-2 config and safetensors checkpoint."""
         try:
             from huggingface_hub import hf_hub_download
@@ -58,7 +68,8 @@ class GPT2Adapter:
         config_path = hf_hub_download(model_id, "config.json", cache_dir=cache_dir)
         checkpoint = hf_hub_download(model_id, "model.safetensors", cache_dir=cache_dir)
         config = AutoConfig.from_pretrained(config_path)
-        return cls(config, Path(checkpoint), storage or TensorStorage(), budget_bytes, policy, prefetch_depth)
+        return cls(config, Path(checkpoint), storage or TensorStorage(), budget_bytes, policy, prefetch_depth,
+                   use_kv_cache, kv_block_size, kv_budget_bytes)
 
     def _ingest_checkpoint(self) -> None:
         with safe_open(self._checkpoint, framework="pt", device="cpu") as source:
@@ -124,9 +135,10 @@ class GPT2Adapter:
             self.memory_manager.release(self._ids[key])
 
     def forward(self, input_ids: torch.Tensor, attention_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """Run GPT-2 forward inference with causal attention on CPU."""
+        """Run GPT-2 inference; KV reuse is opt-in and otherwise full-context."""
         batch, sequence = input_ids.shape
-        positions = torch.arange(sequence, device=input_ids.device).unsqueeze(0).expand(batch, -1)
+        past_length = self.kv_cache.sequence_length if self.kv_cache is not None else 0
+        positions = torch.arange(past_length, past_length + sequence, device=input_ids.device).unsqueeze(0).expand(batch, -1)
         with torch.inference_mode():
             hidden = F.embedding(input_ids, self._tensor("transformer.wte.weight"))
             self.memory_manager.release(self._ids["transformer.wte.weight"])
@@ -147,12 +159,22 @@ class GPT2Adapter:
                 norm = F.layer_norm(hidden, (self.config.n_embd,), p[keys[0]], p[keys[1]], self.config.layer_norm_epsilon)
                 qkv = F.linear(norm, p[keys[2]].T, p[keys[3]]).split(self.config.n_embd, dim=-1)
                 q, k, v = [x.view(batch, sequence, self.config.n_head, -1).transpose(1, 2) for x in qkv]
-                scores = (q @ k.transpose(-2, -1)) / (q.size(-1) ** 0.5)
-                causal = torch.triu(torch.ones(sequence, sequence, dtype=torch.bool), diagonal=1)
+                if self.kv_cache is not None and past_length:
+                    past_k, past_v = self.kv_cache.get(i, 0, past_length)
+                    k_all, v_all = torch.cat([past_k, k], dim=2), torch.cat([past_v, v], dim=2)
+                else:
+                    k_all, v_all = k, v
+                if self.kv_cache is not None:
+                    self.kv_cache.append(i, k, v)
+                total_length = k_all.shape[2]
+                scores = (q @ k_all.transpose(-2, -1)) / (q.size(-1) ** 0.5)
+                key_positions = torch.arange(total_length, device=input_ids.device)
+                query_positions = torch.arange(past_length, past_length + sequence, device=input_ids.device)
+                causal = key_positions.unsqueeze(0) > query_positions.unsqueeze(1)
                 scores = scores.masked_fill(causal, torch.finfo(scores.dtype).min)
                 if attention_mask is not None:
-                    scores = scores.masked_fill(attention_mask[:, None, None, :] == 0, torch.finfo(scores.dtype).min)
-                attn = torch.softmax(scores, dim=-1) @ v
+                    scores = scores.masked_fill(attention_mask[:, None, None, :total_length] == 0, torch.finfo(scores.dtype).min)
+                attn = torch.softmax(scores, dim=-1) @ v_all
                 attn = attn.transpose(1, 2).contiguous().view(batch, sequence, self.config.n_embd)
                 hidden = hidden + F.linear(attn, p[keys[4]].T, p[keys[5]])
                 norm = F.layer_norm(hidden, (self.config.n_embd,), p[keys[6]], p[keys[7]], self.config.layer_norm_epsilon)
@@ -179,16 +201,25 @@ class GPT2Adapter:
 
     def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 20,
                  attention_mask: Optional[torch.Tensor] = None):
-        """Greedy autoregressive generation; recomputes context each step."""
+        """Greedy generation; incremental KV reuse is opt-in."""
         start = time.perf_counter()
         first = None
         result = input_ids
-        for _ in range(max_new_tokens):
-            logits = self.forward(result, attention_mask)
+        for step in range(max_new_tokens):
+            current = result if self.kv_cache is None or self.kv_cache.sequence_length == 0 else result[:, -1:]
+            current_mask = attention_mask
+            if self.kv_cache is not None:
+                current_mask = torch.ones(result.shape[0], result.shape[1], dtype=torch.long, device=result.device)
+            logits = self.forward(current, current_mask)
             result = torch.cat([result, logits[:, -1:, :].argmax(dim=-1)], dim=1)
             if first is None:
                 first = time.perf_counter() - start
         elapsed = time.perf_counter() - start
+        cache = self.kv_cache
         metrics = GenerationMetrics(first or 0.0, max_new_tokens / max(elapsed - (first or 0.0), 1e-9),
-                                    self.memory_manager.process_memory())
+                                    self.memory_manager.process_memory(),
+                                    cache.logical_bytes if cache else 0,
+                                    cache.resident_bytes if cache else 0,
+                                    cache.offloaded_bytes if cache else 0,
+                                    cache.retrieval_seconds if cache else 0.0)
         return result, metrics

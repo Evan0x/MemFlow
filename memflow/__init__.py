@@ -12,6 +12,7 @@ from .gpt2 import GPT2Adapter, GenerationMetrics
 from .execution_graph import ExecutionGraph, OperationNode, TensorLifetime
 from .predictive_scheduler import PredictiveScheduler, SchedulingDecision
 from .memory_budget import DynamicBudgetController, MemoryPressure, MemoryPressureMonitor
+from .kv_cache import KVBlock, KVCacheManager
 
 __all__ = [
     "ProcessMemory",
@@ -42,4 +43,6 @@ __all__ = [
     "DynamicBudgetController",
     "MemoryPressure",
     "MemoryPressureMonitor",
+    "KVBlock",
+    "KVCacheManager",
 ]
