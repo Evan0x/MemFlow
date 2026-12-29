@@ -15,6 +15,10 @@ build/
 __pycache__/
 *.pyc
 .env
+*.env
+*.pem
+*.secret
+*.key
 *.safetensors
 *.pt
 *.pth
@@ -22,5 +26,6 @@ models/
 checkpoints/
 tensor-storage/
 benchmark-results/
+benchmark-results*/
 results/
 *.jsonl

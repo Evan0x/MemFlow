@@ -23,7 +23,7 @@ added), and PyTorch/runtime overhead.
 Example:
 
 ```bash
-python -m memflow.gpt2_example "MemFlow is" \
+memflow infer "MemFlow is" \
   --budget-bytes 268435456 --policy adaptive --prefetch-depth 2
 ```
 

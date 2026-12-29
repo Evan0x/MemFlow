@@ -103,7 +103,9 @@ def _one_run(config: Dict) -> Dict:
             executor.close()
     sampler.stop()
     hits = measured["cache_hits"]
-    measured.update({"latency_seconds": statistics.mean(timings),
+    mean_latency = statistics.mean(timings)
+    measured.update({"latency_seconds": mean_latency,
+                     "throughput_per_second": 1.0 / mean_latency,
                      "latency_stddev_seconds": statistics.pstdev(timings) if len(timings) > 1 else 0.0,
                      "cold_latency_seconds": cold_latency,
                      "peak_rss_bytes": sampler.peak, "cache_hit_rate": (hits / (hits + measured["cache_misses"]) if hits is not None and hits + measured["cache_misses"] else None),
@@ -120,7 +122,8 @@ def _child(config, output):
 
 def _environment() -> Dict:
     return {"python": platform.python_version(), "pytorch": torch.__version__, "os": platform.platform(),
-            "machine": platform.machine(), "cpu": platform.processor(), "logical_cpus": os.cpu_count()}
+            "machine": platform.machine(), "cpu": platform.processor(), "logical_cpus": os.cpu_count(),
+            "memory_bytes": psutil.virtual_memory().total}
 
 
 def run_benchmarks(args) -> List[Dict]:

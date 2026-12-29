@@ -91,6 +91,7 @@ class LayerExecutor:
                 weight = self.memory_manager.retrieve(layer.weight_id)
                 bias = self.memory_manager.retrieve(layer.bias_id) if layer.bias_id else None
                 loading_seconds = time.perf_counter() - loading_started
+                self._schedule_upcoming(index)
                 compute_started = time.perf_counter()
                 try:
                     with torch.inference_mode():
@@ -109,12 +110,14 @@ class LayerExecutor:
                 self.memory_manager.managed_bytes))
             self.prefetcher.adapt(self.memory_manager.budget_bytes - self.memory_manager.managed_bytes,
                                   loading_seconds, time.perf_counter() - compute_started)
-            upcoming = []
-            for next_layer in self._layers[index + 1:index + 1 + self.prefetcher.depth]:
-                if next_layer.kind == "linear":
-                    upcoming.extend([next_layer.weight_id, next_layer.bias_id] if next_layer.bias_id else [next_layer.weight_id])
-            self.prefetcher.schedule(upcoming)
         return output
+
+    def _schedule_upcoming(self, index: int) -> None:
+        upcoming = []
+        for next_layer in self._layers[index + 1:index + 1 + self.prefetcher.depth]:
+            if next_layer.kind == "linear":
+                upcoming.extend([next_layer.weight_id, next_layer.bias_id] if next_layer.bias_id else [next_layer.weight_id])
+        self.prefetcher.schedule(upcoming)
 
     def close(self) -> None:
         self.prefetcher.close()

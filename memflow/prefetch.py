@@ -32,7 +32,8 @@ class Prefetcher:
 
     @property
     def stats(self) -> PrefetchStats:
-        return self._stats
+        with self._lock:
+            return self._stats
 
     def schedule(self, tensor_ids: Iterable[str]) -> None:
         if not self.enabled:
@@ -62,9 +63,10 @@ class Prefetcher:
         started = perf_counter()
         future.result()
         waited = perf_counter() - started
-        stats = self._stats
-        self._stats = PrefetchStats(stats.prefetch_hits + 1, stats.wasted_prefetches,
-                                    stats.waiting_seconds + waited, stats.bytes_loaded)
+        with self._lock:
+            stats = self._stats
+            self._stats = PrefetchStats(stats.prefetch_hits + 1, stats.wasted_prefetches,
+                                        stats.waiting_seconds + waited, stats.bytes_loaded)
 
     def cancel(self, tensor_ids: Optional[Iterable[str]] = None) -> None:
         targets = set(tensor_ids) if tensor_ids is not None else None

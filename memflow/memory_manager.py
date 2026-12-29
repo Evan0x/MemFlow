@@ -79,7 +79,8 @@ class MemoryManager:
 
     @property
     def managed_bytes(self) -> int:
-        return self.current_managed_bytes
+        with self._lock:
+            return self.current_managed_bytes
 
     @property
     def records(self) -> Dict[str, TensorRecord]:
@@ -88,72 +89,80 @@ class MemoryManager:
 
     def register(self, tensor: torch.Tensor, tensor_id: Optional[str] = None) -> str:
         """Persist and make a tensor resident, evicting unpinned tensors FIFO."""
-        metadata_bytes = tensor.numel() * tensor.element_size()
-        if metadata_bytes > self.budget_bytes:
-            raise MemoryError(f"tensor requires {metadata_bytes} bytes, larger than budget {self.budget_bytes}")
-        tensor_id = self.storage.save(tensor, tensor_id)
-        record = TensorRecord(metadata=self.storage.load(tensor_id).metadata, tensor=tensor)
-        self._records[tensor_id] = record
-        self._fifo.append(tensor_id)
-        self._make_room(metadata_bytes, exclude=tensor_id)
-        self.current_managed_bytes += metadata_bytes
-        self.peak_managed_bytes = max(self.peak_managed_bytes, self.current_managed_bytes)
-        return tensor_id
+        with self._lock:
+            if tensor.device.type != "cpu":
+                tensor = tensor.cpu()
+            metadata_bytes = tensor.numel() * tensor.element_size()
+            if metadata_bytes > self.budget_bytes:
+                raise MemoryError(f"tensor requires {metadata_bytes} bytes, larger than budget {self.budget_bytes}")
+            tensor_id = self.storage.save(tensor, tensor_id)
+            record = TensorRecord(metadata=self.storage.load(tensor_id).metadata, tensor=tensor)
+            self._records[tensor_id] = record
+            self._fifo.append(tensor_id)
+            self._make_room(metadata_bytes, exclude=tensor_id)
+            self.current_managed_bytes += metadata_bytes
+            self.peak_managed_bytes = max(self.peak_managed_bytes, self.current_managed_bytes)
+            return tensor_id
 
     def register_offloaded(self, tensor_id: str) -> None:
         """Register an existing storage entry without materializing it."""
-        if tensor_id in self._records:
-            return
-        metadata = self.storage.load(tensor_id).metadata
-        if metadata.logical_size_bytes > self.budget_bytes:
-            raise MemoryError(f"tensor requires {metadata.logical_size_bytes} bytes, larger than budget {self.budget_bytes}")
-        self._records[tensor_id] = TensorRecord(metadata=metadata)
+        with self._lock:
+            if tensor_id in self._records:
+                return
+            metadata = self.storage.load(tensor_id).metadata
+            if metadata.logical_size_bytes > self.budget_bytes:
+                raise MemoryError(f"tensor requires {metadata.logical_size_bytes} bytes, larger than budget {self.budget_bytes}")
+            self._records[tensor_id] = TensorRecord(metadata=metadata)
 
     def retrieve(self, tensor_id: str) -> torch.Tensor:
         """Return a resident tensor, loading it from disk when offloaded."""
-        record = self._record(tensor_id)
-        if not record.resident:
-            self.cache_misses += 1
-            size = record.metadata.logical_size_bytes
-            if size > self.budget_bytes:
-                raise MemoryError(f"tensor requires {size} bytes, larger than budget {self.budget_bytes}")
-            self._make_room(size)
-            started = time.perf_counter()
-            record.tensor = self.storage.load(tensor_id).materialize()
-            if hasattr(self.policy, "observe_reload"):
-                self.policy.observe_reload(tensor_id, time.perf_counter() - started)
-            self.current_managed_bytes += size
-            self.peak_managed_bytes = max(self.peak_managed_bytes, self.current_managed_bytes)
-            self._fifo.append(tensor_id)
-        else:
-            self.cache_hits += 1
-        record.access_count += 1
-        if hasattr(self.policy, "observe_access"):
-            self.policy.observe_access(tensor_id)
-        record.last_access_time = datetime.now(timezone.utc)
-        return record.tensor  # type: ignore[return-value]
+        with self._lock:
+            record = self._record(tensor_id)
+            if not record.resident:
+                self.cache_misses += 1
+                size = record.metadata.logical_size_bytes
+                if size > self.budget_bytes:
+                    raise MemoryError(f"tensor requires {size} bytes, larger than budget {self.budget_bytes}")
+                self._make_room(size)
+                started = time.perf_counter()
+                record.tensor = self.storage.load(tensor_id).materialize()
+                if hasattr(self.policy, "observe_reload"):
+                    self.policy.observe_reload(tensor_id, time.perf_counter() - started)
+                self.current_managed_bytes += size
+                self.peak_managed_bytes = max(self.peak_managed_bytes, self.current_managed_bytes)
+                self._fifo.append(tensor_id)
+            else:
+                self.cache_hits += 1
+            record.access_count += 1
+            if hasattr(self.policy, "observe_access"):
+                self.policy.observe_access(tensor_id)
+            record.last_access_time = datetime.now(timezone.utc)
+            return record.tensor  # type: ignore[return-value]
 
     def release(self, tensor_id: str) -> None:
         """Release a resident reference while retaining its disk-backed copy."""
         self.offload(tensor_id)
 
     def offload(self, tensor_id: str) -> None:
-        record = self._record(tensor_id)
-        if record.pin_count:
-            raise RuntimeError(f"cannot offload pinned tensor: {tensor_id}")
-        if record.tensor is not None:
-            record.tensor = None
-            self.current_managed_bytes -= record.metadata.logical_size_bytes
+        with self._lock:
+            record = self._record(tensor_id)
+            if record.pin_count:
+                raise RuntimeError(f"cannot offload pinned tensor: {tensor_id}")
+            if record.tensor is not None:
+                record.tensor = None
+                self.current_managed_bytes -= record.metadata.logical_size_bytes
 
     @contextmanager
     def pin(self, tensor_id: str) -> Iterator[torch.Tensor]:
         """Pin a retrieved tensor for the duration of a context."""
-        record = self._record(tensor_id)
-        record.pin_count += 1
+        with self._lock:
+            record = self._record(tensor_id)
+            record.pin_count += 1
         try:
             yield self.retrieve(tensor_id)
         finally:
-            record.pin_count -= 1
+            with self._lock:
+                record.pin_count -= 1
 
     def process_memory(self) -> ProcessMemory:
         """Report actual process memory separately from managed cache memory."""

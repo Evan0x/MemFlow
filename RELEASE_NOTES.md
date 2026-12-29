@@ -17,4 +17,5 @@ Known limitations:
 - GPT-2 is the only supported real Transformer architecture.
 - GPT-2 generation does not retain a KV cache.
 - Cache budgets exclude activations and runtime overhead.
-- No benchmark results are included; users must run measurements on their own hardware.
+- Local benchmark artifacts are generated under ignored `benchmark-results/`
+  directories; users should rerun measurements on their own hardware.

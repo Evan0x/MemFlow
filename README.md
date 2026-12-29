@@ -39,8 +39,11 @@ memflow benchmark --output-dir benchmark-results --model-size tiny --budget-byte
 Direct API use:
 
 ```python
+import torch
+
 from memflow import MemoryManager, TensorStorage
 
+tensor = torch.zeros(1024, dtype=torch.float32)
 manager = MemoryManager(64 * 1024 * 1024, TensorStorage("tensor-storage"), policy="lru")
 tensor_id = manager.register(tensor)
 value = manager.retrieve(tensor_id)
@@ -53,9 +56,52 @@ FIFO evicts the oldest resident tensor; LRU evicts the least recently accessed; 
 
 See [docs/architecture.md](docs/architecture.md), [docs/adaptive_policy.md](docs/adaptive_policy.md), and [docs/gpt2_integration.md](docs/gpt2_integration.md).
 
+For conceptual comparisons with Accelerate, FlexGen, DeepSpeed ZeRO-Inference,
+and llama.cpp, see [docs/comparison.md](docs/comparison.md). No cross-runtime
+performance claim is made without matched local measurements.
+
 ## Benchmark results
 
-No benchmark results are committed to this release. Run the benchmark command on the target machine to produce actual CSV, JSON, and PNG measurements. Logical storage-layer byte counters do not prove physical SSD reads because the OS may serve data from cache. Use [docs/benchmark_report.md](docs/benchmark_report.md) and [docs/technical_report.md](docs/technical_report.md) for reporting.
+Measured locally on 2026-12-29 using the existing benchmark runner. The run
+used the tiny model, batch size 8, seed 1234, 2 warm-ups, 5 measured repeats,
+and sequential/repeated/irregular workloads. Each configuration ran in a
+separate spawned process. Values below are averages over the three workloads;
+RSS is sampled process RSS, and managed memory is logical tensor-cache bytes.
+
+Hardware: Apple Silicon arm64 Mac (`Mac16,12`), 10 logical CPUs, 16 GB RAM,
+macOS 27.3.1, Python 3.13.12, PyTorch 2.16.0.
+
+| Budget | Policy | Prefetch | Latency (ms) | Throughput (infer/s) | Peak RSS (MB) | Managed peak (B) | Hit rate | I/O wait (ms) | Evictions |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 8 KiB | Standard | off | 0.009 | 112,832 | 219.4 | 0 | n/a | 0.000 | 0 |
+| 8 KiB | FIFO | off/on | 0.346 / 0.434 | 2,929 / 2,307 | 220.8 / 221.1 | 4,224 | 0 / .333 | 0 / 0.930 | 0 |
+| 8 KiB | LRU | off/on | 0.314 / 0.423 | 3,185 / 2,371 | 220.8 / 221.0 | 4,224 | 0 / .333 | 0 / 1.057 | 0 |
+| 8 KiB | LFU | off/on | 0.350 / 0.438 | 2,872 / 2,285 | 220.6 / 221.2 | 4,224 | 0 / .333 | 0 / 1.121 | 0 |
+| 8 KiB | Adaptive | off/on | 0.319 / 0.449 | 3,141 / 2,250 | 220.5 / 221.0 | 4,224 | 0 / .333 | 0 / 1.104 | 0 |
+| 16 KiB | Standard | off | 0.009 | 113,154 | 219.1 | 0 | n/a | 0.000 | 0 |
+| 16 KiB | FIFO | off/on | 0.325 / 0.420 | 3,096 / 2,380 | 220.8 / 221.2 | 4,224 | 0 / .333 | 0 / 1.115 | 0 |
+| 16 KiB | LRU | off/on | 0.309 / 0.410 | 3,237 / 2,439 | 220.6 / 221.1 | 4,224 | 0 / .333 | 0 / 1.088 | 0 |
+| 16 KiB | LFU | off/on | 0.321 / 0.413 | 3,118 / 2,422 | 220.5 / 221.2 | 4,224 | 0 / .333 | 0 / 1.101 | 0 |
+| 16 KiB | Adaptive | off/on | 0.303 / 0.400 | 3,304 / 2,502 | 220.6 / 221.0 | 4,224 | 0 / .333 | 0 / 1.146 | 0 |
+| 64 KiB | Standard | off | 0.009 | 113,158 | 219.1 | 0 | n/a | 0.000 | 0 |
+| 64 KiB | FIFO | off/on | 0.300 / 0.423 | 3,329 / 2,372 | 220.7 / 221.1 | 4,224 | 0 / .333 | 0 / 1.136 | 0 |
+| 64 KiB | LRU | off/on | 0.306 / 0.400 | 3,270 / 2,501 | 220.6 / 220.9 | 4,224 | 0 / .333 | 0 / 1.171 | 0 |
+| 64 KiB | LFU | off/on | 0.304 / 0.409 | 3,291 / 2,446 | 220.6 / 220.8 | 4,224 | 0 / .333 | 0 / 1.097 | 0 |
+| 64 KiB | Adaptive | off/on | 0.307 / 0.411 | 3,262 / 2,436 | 220.7 / 221.0 | 4,224 | 0 / .333 | 0 / 1.132 | 0 |
+
+Raw measured artifacts are in `benchmark-results/budget-8192/`,
+`benchmark-results/budget-16384/`, and `benchmark-results/budget-65536/`, with
+CSV, JSON, and PNG charts in each directory. The tiny model's largest layer is
+4,224 logical bytes, so all selected budgets fit one layer and produce zero
+evictions; these results do not establish policy superiority. Logical
+storage-layer byte counters do not prove physical SSD reads because the OS may
+serve data from cache. TTFT is not applicable to this non-autoregressive
+benchmark.
+
+The prefetch scheduling optimization and before/after analysis are documented
+in [docs/performance_optimization.md](docs/performance_optimization.md). It
+improved prefetch-enabled latency in this run, but did not reduce bytes read or
+demonstrate a universally superior eviction policy.
 
 ## Hardware requirements
 

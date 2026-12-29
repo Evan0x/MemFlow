@@ -19,7 +19,26 @@ Frequency is normalized access count, reload cost is an exponential moving avera
 
 ## Results
 
-This source release does not include measured results. Run the benchmark on target hardware and attach `results.csv`, `results.json`, and generated charts to a report. No performance superiority claim is made without those results.
+The local run used an Apple Silicon `arm64` Mac (`Mac16,12`), 10 logical CPUs,
+16 GB RAM, macOS 27.3.1, Python 3.13.12, and PyTorch 2.16.0. It used the tiny
+model, batch size 8, seed 1234, three workloads, budgets of 8/16/64 KiB, two
+warm-ups, five repeats, and one spawned process per configuration. All 81
+configurations completed without errors.
+
+The largest layer was 4,224 logical bytes, so every selected budget held one
+layer and eviction count was zero. Standard PyTorch measured approximately
+0.009 ms per inference. MemFlow no-prefetch runs were approximately 0.29–0.35
+ms; prefetch-enabled runs after scheduling optimization were approximately
+0.33–0.45 ms. The optimization reduced prefetch-enabled latency by
+approximately 9–24% versus the prior scheduling order and reduced measured
+prefetch waiting from roughly 0.93–1.17 ms to approximately 0.007–0.12 ms.
+Logical bytes read did not decrease, and these results do not establish policy
+superiority or meaningful eviction-policy rankings.
+
+Measured CSV, JSON, and PNG artifacts are generated locally under
+`benchmark-results/` and `benchmark-results-after/`; those directories are
+intentionally excluded from Git. Rerun `memflow benchmark` to reproduce results
+on another machine.
 
 ## Limitations
 
