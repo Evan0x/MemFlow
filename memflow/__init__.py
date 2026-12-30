@@ -1,5 +1,7 @@
 """Public API for MemFlow tensor storage and memory-constrained inference."""
 
+__version__ = "0.2.0"
+
 from .device import DeviceBackend, DeviceMemory, mps_available
 from .metadata import TensorMetadata
 from .profiler import ProcessMemory, process_memory

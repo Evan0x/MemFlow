@@ -178,6 +178,66 @@ in [docs/performance_optimization.md](docs/performance_optimization.md). It
 improved prefetch-enabled latency in this run, but did not reduce bytes read or
 demonstrate a universally superior eviction policy.
 
+## v0.2.0 release evaluation
+
+The release suite ran on 2026-12-30 using Python 3.13.12, PyTorch 2.16.0,
+macOS 27.3.1, an arm64 Apple Silicon Mac with 10 logical CPUs and 16 GiB
+unified memory. It used one warm-up and three measured repeats per isolated
+configuration. All runs used the same randomly initialized, tiny GPT-2
+checkpoint (2 blocks, width 32), eight input tokens, greedy decoding, and
+three repeats; the KV growth cases used target lengths 16, 32, and 64. The
+historical code was extracted from the actual `v0.1.0` tag
+(`9a15691bcfd3e99f8cb93b87892010d3daeb5f44`). MPS was available and measured.
+The v0.2 source tree had local changes when measured; this is recorded in the
+JSON metadata. This is a runtime mechanics experiment, not a model-quality
+evaluation.
+
+| Matched CPU run | Generation latency | TTFT | Tokens/s | End-to-end incl. model load | Peak RSS | Peak managed cache |
+|---|---:|---:|---:|---:|---:|---:|
+| Standard Transformers | 1.86 ms | 0.23 ms | 4,908 | 998.5 ms | 355.2 MB | n/a |
+| MemFlow v0.1.0 tag | 13.25 ms | 1.62 ms | 690 | 498.7 ms | 254.2 MB | 49.6 KiB |
+| MemFlow v0.2.0 engine | 14.34 ms | 1.77 ms | 559 | 531.1 ms | 258.9 MB | 49.6 KiB |
+
+On this tiny CPU workload, v0.2 generation latency was about 8% higher than
+the tagged v0.1 adapter; standard in-memory Transformers was faster. Every
+matched greedy output agreed token-for-token. The v0.2 Balanced profile
+measured 15.36 ms; Memory-saving measured 37.55 ms and Low-latency measured
+38.32 ms. Those profile names do not describe results on this workload.
+
+Reactive scheduling measured 14.61 ms, predictive scheduling without prefetch
+14.89 ms, and predictive scheduling with prefetch 15.70 ms. Scheduling added
+about 0.25 ms and 0.52 ms respectively; prefetch waiting was about 0.08 ms and
+the observed prefetch hit rate was 6.45%. Fixed budget measured 14.26 ms;
+adaptive budget measured 15.20 ms and made no adjustment because available
+system memory stayed near 24%, within the controller hysteresis band.
+
+FP16 and INT8 reduced peak managed weight bytes from 49.6 KiB to 24.8 KiB and
+12.5 KiB. Their mean tensor reconstruction errors were 8.04e-7 and 3.03e-5;
+their measured latencies (15.10 ms and 14.47 ms) did not improve on the FP32
+14.32 ms run. All generated token sequences matched the standard output in
+this tiny sample. With KV enabled, resident/logical KV storage grew from 7.5
+KiB at sequence length 16 to 15.5 KiB at 32 and 31.5 KiB at 64. Generation
+latency also rose with sequence length; the tested KV implementation was
+slower than the KV-disabled run at length 16.
+
+On the same tiny model, v0.2 CPU measured 14.61 ms and MPS 67.48 ms. MPS
+standard Transformers measured 10.63 ms. MPS did not accelerate this workload;
+v0.2 sampled peak RSS was 470.5 MB on MPS and 258.8 MB on CPU. MPS allocator
+metrics are reported separately and overlap unified process memory.
+
+The full 23-row CSV/JSON dataset and generated latency, throughput, RSS,
+managed-memory, and memory-throughput charts are in
+`benchmark-results/budget-v0.2.0-release/`. The console Benchmarks page reads
+these local artifacts. Reproduce the run with the command below. Logical file
+byte counts remain storage-layer counters and do not represent verified SSD
+traffic. Details and limitations are in [docs/technical_report.md](docs/technical_report.md).
+
+```bash
+memflow benchmark --suite release --output-dir benchmark-results/budget-v0.2.0-release \
+  --budget-bytes 262144 --warmups 1 --repeats 3 --prompt-tokens 8 \
+  --new-tokens 8 --kv-lengths 16 32 64 --include-mps
+```
+
 ## Hardware requirements
 
 Required memory depends on activations and the cache budget; disk space must hold checkpoints and tensor files. The CLI can download GPT-2 weights on first use. The local dashboard uses only checkpoints already present in `models/<name>/` or the Hugging Face cache.

@@ -13,6 +13,9 @@ export interface AnalyticsRun {
   rss: number | null; managed: number | null; throughput: number | null; tokensPerSecond: number | null
   latency: number | null; latencyStddev: number | null; coldLatency: number | null
   firstToken: number | null; hitRate: number | null; ioWait: number | null
+  endToEndLatency: number | null; schedulingOverhead: number | null
+  outputAgreement: number | null; outputMismatches: number | null; deviceMemory: number | null
+  deviceRecommendedMax: number | null; systemAvailableMemory: number | null
   compressionRatio: number | null; reconstructionError: number | null
   accuracy: number | null; perplexity: number | null; kvHistory: KVPoint[]
 }
@@ -68,6 +71,13 @@ export function normalizeDatasets(datasets: BenchmarkDataset[]): AnalyticsRun[] 
       rss: number(raw, 'peak_rss_bytes'), managed: standard ? null : number(raw, 'managed_peak_bytes'),
       throughput: number(raw, 'throughput_per_second'), tokensPerSecond: number(raw, 'tokens_per_second'),
       latency: number(raw, 'latency_seconds'), latencyStddev: sampleStddev ?? (useReportedStddev ? observedStddev : null),
+      endToEndLatency: number(raw, 'end_to_end_latency_seconds'),
+      schedulingOverhead: number(raw, 'scheduling_overhead_seconds'),
+      outputAgreement: number(raw, 'output_token_agreement'),
+      outputMismatches: number(raw, 'output_token_mismatches'),
+      deviceMemory: number(raw, 'device_peak_allocated_bytes'),
+      deviceRecommendedMax: number(raw, 'device_recommended_max_bytes'),
+      systemAvailableMemory: number(raw, 'system_available_bytes'),
       coldLatency: number(raw, 'cold_latency_seconds'), firstToken: number(raw, 'time_to_first_token', 'time_to_first_token_seconds'),
       hitRate: standard ? null : number(raw, 'cache_hit_rate'), ioWait: standard ? null : number(raw, 'prefetch_wait_seconds', 'io_wait_seconds'),
       compressionRatio: number(raw, 'compression_ratio') ?? (originalBytes != null && compressedBytes != null && compressedBytes > 0 ? originalBytes / compressedBytes : null),

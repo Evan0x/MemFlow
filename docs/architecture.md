@@ -17,3 +17,19 @@ is separate from process RSS. Activations, temporary workspace, tokenizer
 memory, and Python/PyTorch runtime allocations are not managed by this
 capacity. On Apple Silicon, CPU and MPS use the same physical unified memory;
 see [device_backend.md](device_backend.md) and [unified_engine.md](unified_engine.md).
+
+## Release evaluation path
+
+The release benchmark suite extends `memflow/benchmark.py`; it does not create
+a separate runtime or alter engine configuration. Each benchmark row runs in
+an isolated process and records its settings alongside measurements. Standard
+Transformers keeps a full GPT-2 model resident, the historical row imports
+`GPT2Adapter` from an archive of the v0.1.0 Git tag, and v0.2 rows construct
+`MemFlowEngine` with the chosen profile or ablation. The suite uses one local
+synthetic checkpoint and deterministic token IDs to compare runtime behavior.
+It samples process RSS separately from logical managed allocations and MPS
+allocator counters. CSV/JSON and charts are written to a local ignored
+`benchmark-results/budget-*` directory, which the read-only API exposes to the
+Benchmarks page. Logical TensorStorage byte counters are never labeled as
+physical disk traffic. See [technical_report.md](technical_report.md) for the
+current measurements and their limitations.

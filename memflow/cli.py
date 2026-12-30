@@ -13,8 +13,11 @@ def _profile(args):
 
 
 def _benchmark(args):
-    from .benchmark import _write_results, run_benchmarks
-    _write_results(run_benchmarks(args), Path(args.output_dir))
+    from .benchmark import _write_release, _write_results, run_benchmarks, run_release_benchmarks
+    if args.suite == "release":
+        _write_release(run_release_benchmarks(args), Path(args.output_dir))
+    else:
+        _write_results(run_benchmarks(args), Path(args.output_dir))
     print(f"Wrote benchmark results to {args.output_dir}")
 
 
@@ -92,10 +95,18 @@ def build_parser():
     comparison.add_argument("--output", help="optional path for measured JSON output")
     comparison.set_defaults(function=_compare_devices)
     benchmark = commands.add_parser("benchmark", help="run isolated performance benchmarks")
+    benchmark.add_argument("--suite", choices=["core", "release"], default="core",
+                           help="release measures the v0.1 tag, v0.2 engine, profiles and optimization ablations")
     benchmark.add_argument("--output-dir", default="benchmark-results"); benchmark.add_argument("--model-size", choices=["tiny", "small", "base"], default="tiny")
     benchmark.add_argument("--budget-bytes", type=int, default=64 * 1024); benchmark.add_argument("--batch-size", type=int, default=8)
     benchmark.add_argument("--warmups", type=int, default=2); benchmark.add_argument("--repeats", type=int, default=5)
     benchmark.add_argument("--prefetch-depth", type=int, default=2); benchmark.add_argument("--seed", type=int, default=1234)
+    benchmark.add_argument("--historical-tag", default="v0.1.0")
+    benchmark.add_argument("--prompt-tokens", type=int, default=8)
+    benchmark.add_argument("--new-tokens", type=int, default=8)
+    benchmark.add_argument("--kv-lengths", type=int, nargs="+", default=[16, 32, 64])
+    benchmark.add_argument("--kv-block-size", type=int, default=16)
+    benchmark.add_argument("--include-mps", action="store_true")
     benchmark.set_defaults(function=_benchmark)
     return parser
 
