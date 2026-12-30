@@ -92,6 +92,7 @@ activations, tokenizer allocations, or runtime overhead.
 See [docs/api.md](docs/api.md) for request schemas, event names, and limits,
 [docs/concurrency.md](docs/concurrency.md) for session scheduling,
 [docs/continuous_batching.md](docs/continuous_batching.md) for batching modes and metrics,
+[docs/request_scheduling.md](docs/request_scheduling.md) for request-level policies, chunked prefill, and API controls,
 and [docs/release_notes_v0.3.0.md](docs/release_notes_v0.3.0.md) for this
 release's changes.
 

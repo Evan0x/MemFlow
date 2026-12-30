@@ -24,7 +24,7 @@ from .benchmarks import benchmark_payload
 from .schemas import (ConfigCapabilitiesResponse, ConfigFieldCapability, ConfigResponse, ConfigUpdate,
                       InferenceStart, ModelsResponse, SessionResponse, StatusResponse, SystemResponse,
                       TelemetryResponse, Metric)
-from .schemas import RequestCancelResponse, RequestListResponse, RequestResponse, RequestSubmission
+from .schemas import RequestCancelResponse, RequestListResponse, RequestResponse, RequestSubmission, RequestSchedulingUpdate
 
 
 class _State:
@@ -123,6 +123,7 @@ def create_app(max_queue_capacity=None):
             rss = psutil.Process().memory_info().rss
             manager = getattr(adapter, "memory_manager", None)
             batching = state.batching_engine.snapshot() if state.batching_engine else None
+            request_scheduling = state.request_manager.scheduling_snapshot()
             kv_caches = manager.kv_caches if manager else ()
             pool_stats = manager.kv_pool.snapshot() if manager and manager.kv_pool else None
             prefix_stats = engine.prefix_cache.snapshot() if engine and engine.prefix_cache else None
@@ -189,12 +190,17 @@ def create_app(max_queue_capacity=None):
                 "batch_scheduling_overhead": _metric(batching["scheduling_overhead_seconds"] if batching else None, "seconds", bool(batching), "batch engine not loaded" if not batching else None),
                 "batched_forward_calls": _metric(batching["batched_forward_calls"] if batching else None, "count", bool(batching), "batch engine not loaded" if not batching else None),
                 "batch_peak_size": _metric(batching["peak_batch_size"] if batching else None, "requests", bool(batching), "batch engine not loaded" if not batching else None),
+                "request_queue_wait_mean": _metric(request_scheduling["queue_wait_mean_seconds"], "seconds", request_scheduling["queue_wait_mean_seconds"] is not None, "no admitted requests"),
+                "request_preemptions": _metric(request_scheduling["preemptions"], "count"),
+                "request_scheduling_overhead": _metric(request_scheduling["scheduling_overhead_seconds"], "seconds"),
+                "request_service_fairness": _metric(request_scheduling["active_service_fairness_jain"], "ratio", request_scheduling["active_service_fairness_jain"] is not None, "no active service samples"),
             }
             metrics["managed_committed"] = _metric(accounting["committed_bytes"] if accounting else None, "bytes", bool(accounting), "inference not active" if not accounting else None)
             return TelemetryResponse(timestamp=_now(), session_id=state.session_id, metrics=metrics,
                                      registry=registry, events=list(state.events)[-64:],
                                      kv_pool=pool_stats,
                                      prefix_cache=prefix_stats,
+                                     request_scheduling=request_scheduling,
                                      request_sessions=state.request_manager.list(limit=1)["active_sessions"])
 
     def run_inference(session_id, request, config, model_path, context_length, stop_event):
@@ -410,11 +416,17 @@ def create_app(max_queue_capacity=None):
                     state.batching_engine = ContinuousBatchingEngine(
                         engine, mode=batch_mode, max_batch_size=max_batch_size,
                         token_budget=batch_token_budget,
+                        prefill_token_budget=prefill_token_budget,
+                        decode_token_budget=decode_token_budget,
+                        request_selector=state.request_manager.order_candidates,
                         on_event=lambda details: emit("batch_iteration", request_ids=details["request_ids"],
                                                       phase=details["phase"], batch_size=details["batch_size"],
                                                       generated_tokens=details["generated_tokens"],
                                                       duration_seconds=details["duration_seconds"]))
                     state.request_manager.batch_engine = state.batching_engine
+            manager_capacity = engine.adapter.memory_manager.budget_bytes - engine.adapter.memory_manager.reserved_bytes
+            if (request.estimated_memory_bytes or 0) > manager_capacity:
+                raise MemoryError("request estimate exceeds the current managed cache capacity")
             tokenizer = engine._tokenizer
             generated_ids = []
             previous_text = ""
@@ -485,15 +497,30 @@ def create_app(max_queue_capacity=None):
     try:
         max_batch_size = max(1, int(os.environ.get("MEMFLOW_MAX_BATCH_SIZE", "2")))
         batch_token_budget = max(1, int(os.environ.get("MEMFLOW_BATCH_TOKEN_BUDGET", "2048")))
+        prefill_token_budget = max(1, int(os.environ.get("MEMFLOW_PREFILL_TOKEN_BUDGET", str(batch_token_budget))))
+        decode_token_budget = max(1, int(os.environ.get("MEMFLOW_DECODE_TOKEN_BUDGET", str(batch_token_budget))))
     except ValueError as exc:
         raise ValueError("batch size and token budget must be positive integers") from exc
     if batch_mode == "sequential":
         max_sessions = 1
+    request_policy = os.environ.get("MEMFLOW_REQUEST_POLICY", "fifo")
+    def request_context(requests):
+        with state.lock:
+            engine, identity = state.request_engine, state.request_engine_identity
+        budget = engine.adapter.memory_manager.budget_bytes if engine and engine.adapter else max(
+            (item.generation_parameters.get("runtime", {}).get("budget_bytes", 1) for item in requests), default=1)
+        def prefix_lookup(item):
+            if (engine is None or engine.prefix_cache is None or identity !=
+                    (item.model_id, tuple(sorted(item.generation_parameters.get("runtime", {}).items())))):
+                return 0
+            return engine.prefix_cache.preview(item.input_tokens)
+        return budget, prefix_lookup
     state.request_manager = RequestManager(lambda request, manager: None,
                                            session_factory=create_queued_session,
                                            max_concurrent_sessions=max_sessions,
                                            max_queue_capacity=max(1, capacity),
-                                           on_event=request_event, batch_mode=batch_mode)
+                                           on_event=request_event, batch_mode=batch_mode,
+                                           scheduling_policy=request_policy, context_provider=request_context)
 
     def tokenize_for_request(model_path, prompt):
         from transformers import AutoTokenizer
@@ -506,6 +533,8 @@ def create_app(max_queue_capacity=None):
         sequence = len(request.input_tokens) + int(request.generation_parameters["max_new_tokens"])
         if sequence > batch_token_budget:
             return None, f"request context ({sequence} tokens) exceeds batch token budget ({batch_token_budget})"
+        if not runtime["kv_cache"] and (len(request.input_tokens) > prefill_token_budget or sequence > decode_token_budget):
+            return None, "prefill/decode token budgets require KV caching for this request length"
         if sequence > int(descriptor["context_length"]):
             return None, f"prompt plus requested tokens exceed the checkpoint context length ({descriptor['context_length']})"
         layers = int(model_config.get("n_layer", 12))
@@ -513,7 +542,8 @@ def create_app(max_queue_capacity=None):
         # GPT-2 uses float32 computation in the current adapter. Estimate the
         # projected KV history when enabled, otherwise a conservative one-layer
         # activation workspace; this is admission guidance, not a process-RSS cap.
-        estimate = (2 * layers * hidden * sequence * 4 if runtime["kv_cache"]
+        rounded = ((sequence + runtime["kv_block_size"] - 1) // runtime["kv_block_size"]) * runtime["kv_block_size"]
+        estimate = (2 * layers * hidden * rounded * 4 if runtime["kv_cache"]
                     else 8 * hidden * sequence * 4)
         limit = min(runtime["budget_bytes"], runtime.get("kv_budget_bytes") or runtime["budget_bytes"])
         if estimate > limit:
@@ -551,6 +581,35 @@ def create_app(max_queue_capacity=None):
     async def list_requests(limit: int = 100):
         return RequestListResponse(**state.request_manager.list(limit))
 
+    @app.get("/api/request-scheduling")
+    async def get_request_scheduling():
+        return {"timestamp": _now(), "scheduling": state.request_manager.scheduling_snapshot(),
+                "batch_token_budget": batch_token_budget,
+                "prefill_token_budget": prefill_token_budget,
+                "decode_token_budget": decode_token_budget}
+
+    @app.post("/api/request-scheduling")
+    async def set_request_scheduling(update: RequestSchedulingUpdate):
+        nonlocal prefill_token_budget, decode_token_budget
+        with state.lock:
+            if state.request_manager.has_requests or (state.future is not None and not state.future.done()):
+                raise HTTPException(409, "change request scheduling only while inference is idle")
+            values = update.model_dump(exclude_unset=True)
+            if any(value is None for value in values.values()):
+                raise HTTPException(422, "request scheduling fields cannot be null")
+            try:
+                state.request_manager.configure_scheduling(
+                    policy=values.get("policy"), coefficients=values.get("coefficients"),
+                    max_wait_seconds=values.get("max_wait_seconds"), aging_seconds=values.get("aging_seconds"))
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+            prefill_token_budget = values.get("prefill_token_budget", prefill_token_budget)
+            decode_token_budget = values.get("decode_token_budget", decode_token_budget)
+            if state.batching_engine is not None:
+                state.batching_engine.prefill_token_budget = prefill_token_budget
+                state.batching_engine.decode_token_budget = decode_token_budget
+        return await get_request_scheduling()
+
     @app.post("/api/requests", response_model=RequestResponse, status_code=202)
     async def submit_request(body: RequestSubmission):
         submitted_at = _now()
@@ -581,7 +640,7 @@ def create_app(max_queue_capacity=None):
                       "runtime": runtime}
         request = InferenceRequest(model_id=body.model_id, input_tokens=tokens,
                                    generation_parameters=parameters, prompt=body.prompt,
-                                   created_at=submitted_at)
+                                   created_at=submitted_at, priority=body.priority)
         try:
             with state.lock:
                 snapshot = state.request_manager.submit(

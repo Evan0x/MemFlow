@@ -27,6 +27,11 @@ The adapter still assembles contiguous K/V tensors before PyTorch attention;
 pool residency and temporary assembly are reported separately. See
 [paged_kv_allocator.md](paged_kv_allocator.md).
 
+The request-level scheduler can split GPT-2 prefill into bounded query-token
+chunks when KV caching is enabled. Each chunk appends to the same ordered KV
+table and uses absolute positions. Separate prefill and decode query budgets
+are described in [request_scheduling.md](request_scheduling.md).
+
 The adapter's model weights, eviction policy, and memory manager are shared.
 The forward pass is batched, but there is one worker and one model forward at
 a time. The model is not computed in parallel across independent workers.

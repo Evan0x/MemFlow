@@ -24,6 +24,12 @@ pool's physical resident capacity enters shared accounting once, while
 contiguous attention materialization is measured separately. See
 [paged_kv_allocator.md](paged_kv_allocator.md).
 
+`RequestManager` and `ContinuousBatchingEngine` use a separate request-level
+policy to choose admission and iteration order. The tensor-level
+`PredictiveScheduler` still controls model-weight prefetch. Request preemption
+occurs only between completed forwards; [request_scheduling.md](request_scheduling.md)
+describes policies, chunked prefill, and memory limits.
+
 ## Release evaluation path
 
 The release benchmark suite extends `memflow/benchmark.py`; it does not create

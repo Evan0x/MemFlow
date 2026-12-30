@@ -10,6 +10,8 @@ from enum import Enum
 from threading import Condition, Event, RLock, Thread
 from typing import Callable, Optional
 
+from .request_scheduling import RequestSchedulingContext, make_request_policy
+
 
 class RequestState(str, Enum):
     QUEUED = "Queued"
@@ -36,14 +38,19 @@ class InferenceRequest:
     state: RequestState = RequestState.QUEUED
     timestamps: dict = field(default_factory=dict)
     estimated_memory_bytes: Optional[int] = None
+    priority: int = 0
     prompt: str = ""
     generated_text: str = ""
     generated_tokens: int = 0
     error: Optional[str] = None
     session_metrics: Optional[dict] = None
     cancel_event: Event = field(default_factory=Event, repr=False, compare=False)
+    last_scheduled_at: Optional[float] = field(default=None, repr=False, compare=False)
+    service_count: int = field(default=0, repr=False, compare=False)
 
     def __post_init__(self):
+        if not 0 <= self.priority <= 10:
+            raise ValueError("request priority must be in [0, 10]")
         self.timestamps.setdefault("queued_at", self.created_at)
 
     def metrics(self) -> dict:
@@ -59,6 +66,7 @@ class InferenceRequest:
             if started is not None and "first_token_at" in self.timestamps else None,
             "end_to_end_seconds": max(0.0, (completed or now) - self.created_at),
             "estimated_memory_bytes": self.estimated_memory_bytes,
+            "priority": self.priority,
             "generated_tokens": self.generated_tokens,
         }
 
@@ -73,6 +81,7 @@ class InferenceRequest:
             "state": self.state.value,
             "metrics": self.metrics(),
             "estimated_memory_bytes": self.estimated_memory_bytes,
+            "priority": self.priority,
             "generated_text": self.generated_text,
             "generated_tokens": self.generated_tokens,
             "error": self.error,
@@ -106,6 +115,12 @@ class RequestQueue:
                 self._condition.wait()
             return self._items.popleft() if self._items else None
 
+    def wait_for_items(self) -> bool:
+        with self._condition:
+            while not self._items and not self._closed:
+                self._condition.wait()
+            return bool(self._items)
+
     def get_nowait(self) -> Optional[InferenceRequest]:
         with self._condition:
             return self._items.popleft() if self._items else None
@@ -133,12 +148,14 @@ class RequestQueue:
 
 
 class RequestManager:
-    """FIFO scheduler that delegates actual inference to a supplied engine callback."""
+    """Bounded admission with pluggable request-level iteration ordering."""
 
     def __init__(self, executor: Callable, *, max_queue_capacity: int = 16,
                  max_records: int = 512, on_event: Optional[Callable] = None,
                  session_factory: Optional[Callable] = None, max_concurrent_sessions: int = 1,
-                 batch_mode: str = "continuous"):
+                 batch_mode: str = "continuous", scheduling_policy="fifo",
+                 scheduling_coefficients=None, max_wait_seconds: float = 30.0,
+                 aging_seconds: float = 10.0, context_provider: Optional[Callable] = None):
         if max_concurrent_sessions < 1:
             raise ValueError("maximum concurrent sessions must be positive")
         if batch_mode not in {"continuous", "static", "sequential"}:
@@ -151,6 +168,19 @@ class RequestManager:
         self.max_concurrent_sessions = max_concurrent_sessions
         self.batch_mode = batch_mode
         self.batch_engine = None
+        self.scheduling_policy = make_request_policy(scheduling_policy, scheduling_coefficients)
+        if max_wait_seconds <= 0 or aging_seconds <= 0:
+            raise ValueError("request aging intervals must be positive")
+        self.max_wait_seconds = float(max_wait_seconds)
+        self.aging_seconds = float(aging_seconds)
+        self.context_provider = context_provider
+        self.decisions = deque(maxlen=512)
+        self.scheduling_overhead_seconds = 0.0
+        self.preemptions = 0
+        self.preemption_selection_seconds = 0.0
+        self._last_selected_ids = frozenset()
+        self._wait_samples = deque(maxlen=512)
+        self._created_at = time.time()
         self._lock = RLock()
         self._records: OrderedDict[str, InferenceRequest] = OrderedDict()
         self._active: Optional[InferenceRequest] = None
@@ -178,6 +208,8 @@ class RequestManager:
             }.get(state)
             if stamp_key:
                 request.timestamps.setdefault(stamp_key, time.time())
+            if state == RequestState.ADMITTED:
+                self._wait_samples.append(max(0.0, request.timestamps["admitted_at"] - request.timestamps["queued_at"]))
             if state in _TERMINAL:
                 request.timestamps["completed_at"] = time.time()
                 if state == RequestState.CANCELLED:
@@ -218,9 +250,98 @@ class RequestManager:
             if request.state in _TERMINAL:
                 self._records.pop(request_id, None)
 
+    def configure_scheduling(self, *, policy=None, coefficients=None,
+                             max_wait_seconds=None, aging_seconds=None):
+        with self._lock:
+            if self.has_requests:
+                raise RuntimeError("change request scheduling only while idle")
+            next_policy = make_request_policy(policy or self.scheduling_policy.name,
+                                              coefficients if coefficients is not None else self.scheduling_policy.coefficients)
+            next_wait = self.max_wait_seconds if max_wait_seconds is None else float(max_wait_seconds)
+            next_aging = self.aging_seconds if aging_seconds is None else float(aging_seconds)
+            if next_wait <= 0 or next_aging <= 0:
+                raise ValueError("request aging intervals must be positive")
+            self.scheduling_policy, self.max_wait_seconds, self.aging_seconds = next_policy, next_wait, next_aging
+
+    def _context(self, requests):
+        if self.context_provider is not None:
+            budget, prefix_lookup = self.context_provider(requests)
+        else:
+            budget = max((item.generation_parameters.get("runtime", {}).get("budget_bytes", 1)
+                          for item in requests), default=1)
+            prefix_lookup = None
+        return RequestSchedulingContext(max(1, int(budget)), prefix_lookup,
+                                        self.max_wait_seconds, self.aging_seconds,
+                                        max((len(item.input_tokens) + int(item.generation_parameters.get("max_new_tokens", 1))
+                                             - item.generated_tokens for item in requests), default=1))
+
+    def _choose(self, candidates, stage):
+        started = time.perf_counter()
+        selected, detail = self.scheduling_policy.rank(candidates, self._context(candidates))
+        elapsed = time.perf_counter() - started
+        with self._lock:
+            self.scheduling_overhead_seconds += elapsed
+            self.decisions.append({"timestamp": time.time(), "stage": stage,
+                                   "policy": self.scheduling_policy.name,
+                                   "request_id": selected.request_id, "candidates": len(candidates),
+                                   **detail})
+        self._notify(selected, "scheduled", stage=stage, policy=self.scheduling_policy.name,
+                     score=detail["score"], reason=detail["reason"])
+        return selected
+
+    def _next_queued(self):
+        while self.queue.wait_for_items():
+            pending = self.queue.snapshot()
+            if pending:
+                selected = self._choose(pending, "queue")
+                item = self.queue.remove(selected.request_id)
+                if item is not None:
+                    return item
+        return None
+
+    def order_candidates(self, items):
+        remaining, ordered = list(items), []
+        while remaining:
+            selected = self._choose([request for request, _ in remaining], "iteration")
+            index = next(i for i, (request, _) in enumerate(remaining) if request is selected)
+            ordered.append(remaining.pop(index))
+        return ordered
+
+    def record_iteration(self, selected, selection_seconds=0.0):
+        now = time.time()
+        selected_ids = frozenset(request.request_id for request, _ in selected)
+        with self._lock:
+            yielded = (self._last_selected_ids & self._active_sessions.keys()) - selected_ids
+            if yielded:
+                self.preemptions += 1
+                self.preemption_selection_seconds += selection_seconds
+            self._last_selected_ids = selected_ids
+            for request, _ in selected:
+                request.last_scheduled_at = now
+                request.service_count += 1
+
+    def scheduling_snapshot(self):
+        with self._lock:
+            waits = sorted(self._wait_samples)
+            services = [request.service_count for request in self._active_sessions.values()]
+            fairness = (sum(services) ** 2 / (len(services) * sum(count * count for count in services))
+                        if services and any(services) else None)
+            batch = self.batch_engine.snapshot() if self.batch_engine is not None else None
+            return {"policy": self.scheduling_policy.name,
+                    "coefficients": dict(self.scheduling_policy.coefficients),
+                    "max_wait_seconds": self.max_wait_seconds, "aging_seconds": self.aging_seconds,
+                    "decisions": list(self.decisions)[-64:],
+                    "scheduling_overhead_seconds": self.scheduling_overhead_seconds,
+                    "preemptions": self.preemptions,
+                    "preemption_selection_seconds": self.preemption_selection_seconds,
+                    "queue_wait_mean_seconds": sum(waits) / len(waits) if waits else None,
+                    "queue_wait_p95_seconds": waits[min(len(waits)-1, int(0.95 * len(waits)))] if waits else None,
+                    "active_service_fairness_jain": fairness,
+                    "aggregate_tokens_per_second": batch.get("aggregate_tokens_per_second") if batch else None}
+
     def _work(self):
         while True:
-            request = self.queue.get()
+            request = self._next_queued()
             if request is None:
                 return
             with self._lock:
@@ -318,6 +439,7 @@ class RequestManager:
                     "completed_count": completed_count,
                     "max_concurrent_sessions": self.max_concurrent_sessions,
                     "batching": self.batch_engine.snapshot() if self.batch_engine is not None else None,
+                    "scheduling": self.scheduling_snapshot(),
                     "active": active, "active_sessions": active_sessions,
                     "queued": queued, "requests": items}
 
@@ -338,7 +460,7 @@ class RequestManager:
         while True:
             if not ready:
                 cohort_started = False
-                request = self.queue.get()
+                request = self._next_queued()
                 if request is None:
                     return
                 with self._lock:
@@ -364,19 +486,22 @@ class RequestManager:
                 pending = self.queue.snapshot()
                 if not pending:
                     break
-                next_request = pending[0]
                 first = ready[0][0]
-                if (next_request.model_id != first.model_id or
-                        next_request.generation_parameters.get("runtime") != first.generation_parameters.get("runtime")):
+                compatible = [item for item in pending if item.model_id == first.model_id and
+                              item.generation_parameters.get("runtime") == first.generation_parameters.get("runtime")]
+                if not compatible:
                     break
                 limit = int(first.generation_parameters["runtime"]["budget_bytes"])
                 if self.batch_engine is not None:
                     manager = self.batch_engine.engine.adapter.memory_manager
                     limit = min(limit, manager.budget_bytes - manager.reserved_bytes)
                 committed = sum(item.estimated_memory_bytes or 0 for item, _ in ready)
-                if committed + (next_request.estimated_memory_bytes or 0) > limit:
+                feasible = [item for item in compatible
+                            if committed + (item.estimated_memory_bytes or 0) <= limit]
+                if not feasible:
                     break
-                request = self.queue.get_nowait()
+                next_request = self._choose(feasible, "admission")
+                request = self.queue.remove(next_request.request_id)
                 if request is None:
                     break
                 with self._lock:
@@ -400,7 +525,9 @@ class RequestManager:
                 self._run_batched_iteration(ready)
                 cohort_started = True
                 continue
-            request, session = ready.popleft()
+            request, session = self.order_candidates(ready)[0]
+            ready.remove((request, session))
+            self.record_iteration([(request, session)])
             terminal_state = None
             try:
                 if request.cancel_event.is_set():
@@ -457,6 +584,7 @@ class RequestManager:
 
     def _run_batched_iteration(self, ready):
         batcher = self.batch_engine
+        selecting_at = time.perf_counter()
         try:
             phase, selected = batcher.select(list(ready))
         except Exception as exc:
@@ -474,6 +602,8 @@ class RequestManager:
             self._finish_batched_session(request, session, RequestState.FAILED)
             return
         selected_ids = {request.request_id for request, _ in selected}
+        if phase != "cancel":
+            self.record_iteration(selected, time.perf_counter() - selecting_at)
         ready_items = [item for item in ready if item[0].request_id not in selected_ids]
         ready.clear()
         ready.extend(ready_items)

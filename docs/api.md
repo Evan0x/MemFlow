@@ -41,6 +41,9 @@ Endpoints:
 - `GET /api/config/capabilities` — editable fields, choices, limits, reload requirements, and unavailable engine controls.
 - `POST /api/config` — validate and save settings while no inference worker is active. Unknown settings are rejected. `kv_budget_bytes: null` restores the adapter default.
 - `GET /api/metrics` — timestamped memory, cache, inference, and KV metrics.
+- `GET /api/request-scheduling` / `POST /api/request-scheduling` — request policy,
+  coefficients, prefill/decode query budgets, and bounded decisions. See
+  [request_scheduling.md](request_scheduling.md).
 - `POST /api/prefix-cache/clear` — release retained prefix KV entries for the loaded engine.
   `prefix_cache` telemetry reports exact-token reuse and observed first-token latency;
   see [prefix_cache.md](prefix_cache.md).

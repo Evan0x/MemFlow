@@ -51,6 +51,18 @@ class PrefixCacheManager:
     def _keys(self, tokens):
         return tuple(_fingerprints(tokens, self.block_size))
 
+    def preview(self, tokens):
+        """Read-only longest match for admission scoring; never changes hit metrics."""
+        with self._lock:
+            if not self.enabled or len(tokens) < self.block_size + 1:
+                return 0
+            tokens = tuple(int(token) for token in tokens)
+            for length, digest in reversed(self._keys(tokens[:-1])):
+                if any(self._entries[identity].tokens[:length] == tokens[:length]
+                       for identity in self._index.get((length, digest), ())):
+                    return length
+            return 0
+
     def lookup(self, tokens, target, compatibility_key):
         """Share the longest exact complete-block prefix, leaving a query token."""
         with self._lock:

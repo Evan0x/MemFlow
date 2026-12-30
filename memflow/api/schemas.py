@@ -81,7 +81,18 @@ class RequestSubmission(BaseModel):
     top_k: int = Field(default=0, ge=0, le=50257)
     top_p: float = Field(default=1.0, gt=0, le=1)
     seed: Optional[int] = Field(default=None, ge=0, le=9223372036854775807)
+    priority: int = Field(default=0, ge=0, le=10)
     runtime: Optional[InferenceRuntime] = None
+
+
+class RequestSchedulingUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    policy: Optional[str] = Field(default=None, pattern=r"^(fifo|shortest-job|priority|fair|adaptive)$")
+    coefficients: Optional[Dict[str, float]] = None
+    max_wait_seconds: Optional[float] = Field(default=None, gt=0)
+    aging_seconds: Optional[float] = Field(default=None, gt=0)
+    prefill_token_budget: Optional[int] = Field(default=None, ge=1)
+    decode_token_budget: Optional[int] = Field(default=None, ge=1)
 
 
 class RequestResponse(BaseModel):
@@ -97,6 +108,7 @@ class RequestListResponse(BaseModel):
     completed_count: int
     max_concurrent_sessions: int = 1
     batching: Optional[Dict[str, Any]] = None
+    scheduling: Optional[Dict[str, Any]] = None
     active: Optional[Dict[str, Any]] = None
     active_sessions: List[Dict[str, Any]] = []
     queued: List[Dict[str, Any]] = []
@@ -125,6 +137,7 @@ class TelemetryResponse(BaseModel):
     request_sessions: List[Dict[str, Any]] = []
     kv_pool: Optional[Dict[str, Any]] = None
     prefix_cache: Optional[Dict[str, Any]] = None
+    request_scheduling: Optional[Dict[str, Any]] = None
 
 
 class SessionResponse(BaseModel):

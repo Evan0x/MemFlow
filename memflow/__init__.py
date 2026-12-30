@@ -25,6 +25,10 @@ from .session import InferenceSession
 from .batching import ContinuousBatchingEngine
 from .accounting import SharedMemoryAccounting, ManagedMemorySnapshot
 from .request_manager import InferenceRequest, RequestManager, RequestQueue, RequestState
+from .request_scheduling import (RequestSchedulingPolicy, RequestSchedulingContext,
+                                 FIFORequestPolicy, ShortestEstimatedJobFirstPolicy,
+                                 PriorityPolicy, FairAgingPolicy, AdaptiveRequestPolicy,
+                                 make_request_policy)
 
 __all__ = [
     "DeviceBackend",
@@ -69,4 +73,7 @@ __all__ = [
     "SharedMemoryAccounting", "ManagedMemorySnapshot",
     "InferenceRequest", "RequestManager", "RequestQueue", "RequestState", "InferenceSession",
     "ContinuousBatchingEngine",
+    "RequestSchedulingPolicy", "RequestSchedulingContext", "FIFORequestPolicy",
+    "ShortestEstimatedJobFirstPolicy", "PriorityPolicy", "FairAgingPolicy",
+    "AdaptiveRequestPolicy", "make_request_policy",
 ]

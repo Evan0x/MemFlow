@@ -51,6 +51,8 @@ class InferenceSession:
         self.token_position = int(self.input_ids.shape[1])
         self.peak_kv_resident_bytes = 0
         self.prefix_reused_tokens = 0
+        self._prefill_cursor = 0
+        self._prepared_tokens = 0
         self.created_at = time.time()
         self.started_at = None
         self.first_token_at = None
@@ -71,47 +73,75 @@ class InferenceSession:
     def done(self):
         return self.state in {"Completed", "Cancelled", "Failed"}
 
-    def prefill(self):
+    def prefill(self, max_query_tokens=None):
         with self.engine._execution_lock:
-            prepared = self.begin_prefill()
-            if prepared is None:
-                return
-            inputs, mask = prepared
-            logits = self.engine.adapter.forward(inputs, mask, kv_cache=self.kv_cache)
-            self.finish_prefill(logits[:, -1:, :])
+            while self.state in {"Admitted", "Prefilling"}:
+                prepared = self.prepare_prefill_chunk(max_query_tokens)
+                if prepared is None:
+                    return
+                inputs, mask = prepared
+                logits = self.engine.adapter.forward(inputs, mask, kv_cache=self.kv_cache)
+                self.finish_prefill(logits[:, -1:, :])
+                if max_query_tokens is not None:
+                    return
 
     def begin_prefill(self):
+        return self.prepare_prefill_chunk(None)
+
+    @property
+    def prefill_remaining_tokens(self):
+        with self._lock:
+            return max(0, int(self.input_ids.shape[1]) - self._prefill_cursor) if self.input_ids is not None else 0
+
+    def prepare_prefill_chunk(self, max_query_tokens=None):
         with self.engine._execution_lock, self._lock:
-            if self.state != "Admitted" or self.stop_event.is_set():
+            if self.state not in {"Admitted", "Prefilling"} or self.stop_event.is_set():
                 return None
-            self.state = "Prefilling"
-            self.started_at = time.time()
-            adapter = self.engine.adapter
-            self.result = adapter.backend.materialize(self.input_ids)
-            self.attention_mask = (adapter.backend.materialize(self.attention_mask)
-                                   if self.attention_mask is not None else None)
-            prefix = self.engine.prefix_cache
-            if prefix is not None and prefix.enabled and self.kv_cache is not None:
-                tokens = self.input_ids[0].tolist()
-                self.prefix_reused_tokens = prefix.lookup(tokens, self.kv_cache,
-                                                           self.engine._prefix_identity)
-                if self.prefix_reused_tokens:
-                    self.engine._emit("prefix_hit", request_id=self.session_id,
-                                      reused_tokens=self.prefix_reused_tokens)
-                    mask = torch.ones_like(self.result, dtype=torch.long)
-                    return self.result[:, self.prefix_reused_tokens:], mask
-            return self.result, self.attention_mask
+            if self._prepared_tokens:
+                raise RuntimeError("finish the current prefill chunk before preparing another")
+            if max_query_tokens is not None and max_query_tokens < 1:
+                raise ValueError("prefill query budget must be positive")
+            if self.state == "Admitted":
+                self.state = "Prefilling"
+                self.started_at = time.time()
+                adapter = self.engine.adapter
+                self.result = adapter.backend.materialize(self.input_ids)
+                self.attention_mask = (adapter.backend.materialize(self.attention_mask)
+                                       if self.attention_mask is not None else None)
+                prefix = self.engine.prefix_cache
+                if prefix is not None and prefix.enabled and self.kv_cache is not None:
+                    self.prefix_reused_tokens = prefix.lookup(self.input_ids[0].tolist(), self.kv_cache,
+                                                               self.engine._prefix_identity)
+                    self._prefill_cursor = self.prefix_reused_tokens
+                    if self.prefix_reused_tokens:
+                        self.engine._emit("prefix_hit", request_id=self.session_id,
+                                          reused_tokens=self.prefix_reused_tokens)
+            remaining = self.prefill_remaining_tokens
+            if self.kv_cache is None and max_query_tokens is not None and remaining > max_query_tokens:
+                raise ValueError("chunked prefill requires KV caching")
+            count = min(remaining, max_query_tokens) if max_query_tokens is not None else remaining
+            end = self._prefill_cursor + count
+            self._prepared_tokens = count
+            mask = (torch.ones((1, end), dtype=torch.long, device=self.result.device)
+                    if self.kv_cache is not None else self.attention_mask)
+            return self.result[:, self._prefill_cursor:end], mask
 
     def finish_prefill(self, logits):
         with self.engine._execution_lock, self._lock:
             if self.state != "Prefilling":
                 raise RuntimeError("session is not prefilling")
+            if not self._prepared_tokens:
+                raise RuntimeError("no prefill chunk is pending")
+            self._prefill_cursor += self._prepared_tokens
+            self._prepared_tokens = 0
+            self._observe_kv()
+            if self.prefill_remaining_tokens:
+                return
             self._logits = logits.detach().clone()
             prefix = self.engine.prefix_cache
             if prefix is not None and prefix.enabled and self.kv_cache is not None:
                 prefix.try_insert(self.input_ids[0].tolist(), self.kv_cache,
                                   self.engine._prefix_identity)
-            self._observe_kv()
             self.state = "Decoding"
 
     @property
@@ -192,6 +222,7 @@ class InferenceSession:
                     "error": self.error,
                     "generated_tokens": self.generated_tokens,
                     "prefix_reused_tokens": self.prefix_reused_tokens,
+                    "prefill_remaining_tokens": self.prefill_remaining_tokens,
                     "token_position": self.token_position,
                     "execution_seconds": max(0.0, end - started) if started else None,
                     "time_to_first_token_seconds": self.first_token_at - started if self.first_token_at and started else None,
