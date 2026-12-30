@@ -1,13 +1,13 @@
 import { create } from 'zustand'
 import { api } from '../lib/api'
-import type { ConfigResponse, ExecutionResponse, InferenceSession, InferenceStart, ModelsResponse, StatusResponse, SystemResponse, TelemetryResponse } from '../types/api'
+import type { ConfigResponse, EngineResponse, ExecutionResponse, InferenceSession, InferenceStart, ModelsResponse, StatusResponse, SystemResponse, TelemetryResponse } from '../types/api'
 
 type Connection = 'connected' | 'disconnected' | 'checking'
 type Stream = 'connecting' | 'connected' | 'disconnected'
 interface RuntimeState {
   connection: Connection; stream: Stream; error: string | null; health: StatusResponse | null; system: SystemResponse | null
   models: ModelsResponse | null; config: ConfigResponse | null; telemetry: TelemetryResponse | null
-  session: InferenceSession | null; startPending: boolean
+  session: InferenceSession | null; startPending: boolean; engine: EngineResponse | null
   execution: ExecutionResponse | null; history: Array<{ time: number; rss: number; managed: number | null }>
   refresh: () => Promise<void>; poll: () => Promise<void>; applyTelemetry: (telemetry: TelemetryResponse) => void; applySession: (session: InferenceSession | null) => void
   startInference: (request: InferenceStart) => Promise<StatusResponse>; stopInference: () => Promise<void>
@@ -18,13 +18,13 @@ let refreshPending = false
 let pollPending = false
 
 export const useRuntimeStore = create<RuntimeState>((set, get) => ({
-  connection: 'checking', stream: 'connecting', error: null, health: null, system: null, models: null, config: null, telemetry: null, execution: null, session: null, startPending: false, history: [],
+  connection: 'checking', stream: 'connecting', error: null, health: null, system: null, models: null, config: null, telemetry: null, execution: null, session: null, startPending: false, engine: null, history: [],
   refresh: async () => {
     if (refreshPending) return
     refreshPending = true
     try {
-      const [health, system, models, config, telemetry, execution, session] = await Promise.all([api.health(), api.system(), api.models(), api.config(), api.metrics(), api.execution(), api.inferenceSession()])
-      set({ health, system, models, config, execution, connection: 'connected', error: null })
+      const [health, system, models, config, telemetry, execution, session, engine] = await Promise.all([api.health(), api.system(), api.models(), api.config(), api.metrics(), api.execution(), api.inferenceSession(), api.engine()])
+      set({ health, system, models, config, execution, engine, connection: 'connected', error: null })
       get().applyTelemetry(telemetry)
       get().applySession(session.session)
     } catch (error) { set({ connection: 'disconnected', error: error instanceof Error ? error.message : 'Backend unavailable' }) }
@@ -35,13 +35,14 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => ({
     pollPending = true
     try {
       const streamAvailable = get().stream === 'connected'
-      const [health, execution, session, telemetry] = await Promise.all([
+      const [health, execution, session, telemetry, engine] = await Promise.all([
         api.health(), api.execution(),
         streamAvailable ? Promise.resolve(null) : api.inferenceSession(),
         streamAvailable ? Promise.resolve(null) : api.metrics(),
+        api.engine(),
       ])
       const wasDisconnected = get().connection !== 'connected'
-      set({ health, execution, connection: 'connected', error: null })
+      set({ health, execution, engine, connection: 'connected', error: null })
       if (session) get().applySession(session.session)
       if (telemetry) get().applyTelemetry(telemetry)
       if (wasDisconnected) void get().refresh()

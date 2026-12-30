@@ -10,7 +10,13 @@ Model parameters can exceed application memory even when only a small portion is
 
 ```mermaid
 flowchart LR
-    CLI[Argparse CLI] --> Exec[LayerExecutor / GPT2Adapter]
+    CLI[CLI / FastAPI] --> Engine[MemFlowEngine]
+    Engine --> Exec[GPT2Adapter]
+    Engine --> Account[Shared managed accounting]
+    Engine --> Budget[DynamicBudgetController]
+    Exec --> Graph[ExecutionGraph / Scheduler]
+    Exec --> KV[KVCacheManager]
+    Exec --> Quant[QuantizationManager]
     Exec --> Device[CPU / Apple MPS backend]
     Exec --> MM[MemoryManager]
     MM --> Policy[FIFO / LRU / LFU / AdaptivePolicy]
@@ -34,6 +40,7 @@ python -m pip install -e '.[all]'  # GPT-2 and chart support
 ```bash
 memflow profile
 memflow infer "MemFlow is" --budget-bytes 268435456 --policy adaptive --prefetch-depth 2
+memflow infer "MemFlow is" --optimization-profile memory-saving --max-new-tokens 8
 memflow benchmark --output-dir benchmark-results --model-size tiny --budget-bytes 65536
 ```
 
@@ -50,6 +57,20 @@ tensor_id = manager.register(tensor)
 value = manager.retrieve(tensor_id)
 manager.release(tensor_id)
 ```
+
+Unified GPT-2 interface:
+
+```python
+from memflow import EngineConfig, MemFlowEngine
+
+with MemFlowEngine(EngineConfig.for_profile("balanced")) as engine:
+    engine.initialize("gpt2")
+    text, generation = engine.generate("MemFlow is", max_new_tokens=8)
+    print(text, generation.tokens_per_second)
+    print(engine.memory_snapshot())
+```
+
+See [docs/unified_engine.md](docs/unified_engine.md) for profiles, lifecycle, feature controls, and accounting.
 
 ## MemFlow Console
 
@@ -186,7 +207,7 @@ settings, environment, and unrounded values.
 
 ## Limitations
 
-GPT-2 is the only real Transformer architecture supported. Generation recomputes the full context by default; an optional block-based KV cache supports incremental decoding. Cache budgets cover managed parameters only; activations, KV state, dequantization temporaries, and Python/PyTorch runtime overhead are excluded. The adaptive policy is experimental and has not been claimed superior without benchmark evidence. CUDA, universal model compatibility, and cloud infrastructure are not implemented. Unsupported MPS operations fail with an explicit instruction to rerun on CPU.
+GPT-2 is the only real Transformer architecture supported by the unified engine. Generation recomputes the full context by default; an optional block-based KV cache supports incremental decoding. The unified managed budget covers resident weights, resident KV blocks, and in-flight weight reservations. It excludes activations, temporary attention tensors, dequantization buffers, checkpoint ingestion, and Python/PyTorch runtime overhead; it is not an RSS limit or an OOM guarantee. The earlier benchmark numbers above predate the unified engine and do not measure its profiles. The adaptive policy is experimental and has not been claimed superior without benchmark evidence. CUDA, universal model compatibility, and cloud infrastructure are not implemented. Unsupported MPS operations fail with an explicit instruction to rerun on CPU.
 
 ## Future development
 

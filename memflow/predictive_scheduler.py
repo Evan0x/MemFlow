@@ -56,9 +56,9 @@ class PredictiveScheduler:
                        if tensor_id not in self._scheduled and not self.manager.is_resident(tensor_id)]
         if not unscheduled:
             return
-        self.prefetcher.schedule(unscheduled)
+        scheduled = self.prefetcher.schedule(unscheduled)
         now = time.perf_counter()
-        for offset, tensor_id in enumerate(unscheduled):
+        for offset, tensor_id in enumerate(scheduled):
             self._scheduled[tensor_id] = position + offset + 1
             self.decisions.append(SchedulingDecision(
                 tensor_id, "prefetch", now, self._scheduled[tensor_id],
@@ -95,6 +95,8 @@ class PredictiveScheduler:
             self.prefetcher.depth = min(getattr(self.prefetcher, "_configured_depth", self.lookahead), self.lookahead)
 
     def evict_expired(self, position: int) -> None:
+        if not self.enabled:
+            return
         for tensor_id, lifetime in self.graph.lifetimes.items():
             if lifetime.reusable_weight and lifetime.last_use <= position:
                 record = self.manager.records.get(tensor_id)

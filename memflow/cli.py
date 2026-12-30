@@ -31,24 +31,24 @@ def _compare_devices(args):
 
 
 def _inference(args):
+    from .config import EngineConfig
+    from .engine import MemFlowEngine
+    overrides = {key: value for key, value in vars(args).items()
+                 if key in EngineConfig.__dataclass_fields__ and key != "profile" and value is not None}
     try:
-        from transformers import AutoTokenizer
-    except ImportError as exc:
-        raise SystemExit("GPT-2 inference requires: python -m pip install 'memflow[gpt2]'") from exc
-    from .gpt2 import GPT2Adapter
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
-    adapter = GPT2Adapter.from_pretrained(args.model, budget_bytes=args.budget_bytes,
-                                          policy=args.policy, prefetch_depth=args.prefetch_depth,
-                                          use_kv_cache=args.kv_cache, kv_block_size=args.kv_block_size,
-                                          kv_budget_bytes=args.kv_budget_bytes,
-                                          quantization_policy=args.quantization, device=args.device)
+        config = EngineConfig.for_profile(args.optimization_profile).updated(overrides)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    engine = MemFlowEngine(config)
     try:
-        inputs = tokenizer(args.prompt, return_tensors="pt")["input_ids"]
-        output, metrics = adapter.generate(inputs, args.max_new_tokens)
-        print(tokenizer.decode(output[0], skip_special_tokens=True))
+        engine.initialize(args.model)
+        output, metrics = engine.generate(args.prompt, args.max_new_tokens,
+                                          temperature=args.temperature, top_k=args.top_k,
+                                          top_p=args.top_p, seed=args.seed)
+        print(output)
         print(metrics)
     finally:
-        adapter.close()
+        engine.close()
 
 
 def build_parser():
@@ -56,17 +56,29 @@ def build_parser():
     commands = parser.add_subparsers(dest="command", required=True)
     profile = commands.add_parser("profile", help="report current process memory")
     profile.set_defaults(function=_profile)
-    inference = commands.add_parser("infer", help="generate text with the GPT-2 adapter")
+    inference = commands.add_parser("infer", help="generate text with the unified GPT-2 engine")
     inference.add_argument("prompt"); inference.add_argument("--model", default="gpt2")
-    inference.add_argument("--budget-bytes", type=int, default=256 * 1024 * 1024)
-    inference.add_argument("--policy", choices=["fifo", "lru", "lfu", "adaptive"], default="adaptive")
-    inference.add_argument("--prefetch-depth", type=int, default=0); inference.add_argument("--max-new-tokens", type=int, default=20)
-    inference.add_argument("--kv-cache", action="store_true", help="enable incremental disk-backed KV reuse")
-    inference.add_argument("--kv-block-size", type=int, default=16)
+    inference.add_argument("--optimization-profile", choices=["balanced", "memory-saving", "low-latency", "custom"], default="balanced")
+    inference.add_argument("--budget-bytes", type=int)
+    inference.add_argument("--policy", choices=["fifo", "lru", "lfu", "adaptive"])
+    inference.add_argument("--prefetch-depth", type=int); inference.add_argument("--max-new-tokens", type=int, default=20)
+    inference.add_argument("--prefetch-enabled", action=argparse.BooleanOptionalAction, default=None)
+    inference.add_argument("--predictive-scheduling", action=argparse.BooleanOptionalAction, default=None)
+    inference.add_argument("--scheduling-lookahead", type=int)
+    inference.add_argument("--dynamic-budget", action=argparse.BooleanOptionalAction, default=None)
+    inference.add_argument("--min-budget-bytes", type=int)
+    inference.add_argument("--max-budget-bytes", type=int)
+    inference.add_argument("--kv-cache", action=argparse.BooleanOptionalAction, default=None, help="enable incremental disk-backed KV reuse")
+    inference.add_argument("--kv-block-size", type=int)
     inference.add_argument("--kv-budget-bytes", type=int, default=None)
-    inference.add_argument("--quantization", choices=["fp32", "fp16", "int8"], default="fp32")
-    inference.add_argument("--device", choices=["cpu", "mps", "auto"], default="cpu",
+    inference.add_argument("--quantization", choices=["fp32", "fp16", "int8"])
+    inference.add_argument("--quantization-enabled", action=argparse.BooleanOptionalAction, default=None)
+    inference.add_argument("--device", choices=["cpu", "mps", "auto"],
                            help="compute device; auto selects MPS when available, otherwise CPU")
+    inference.add_argument("--temperature", type=float, default=1.0)
+    inference.add_argument("--top-k", type=int, default=0)
+    inference.add_argument("--top-p", type=float, default=1.0)
+    inference.add_argument("--seed", type=int)
     inference.set_defaults(function=_inference)
     comparison = commands.add_parser("compare-devices", help="measure identical sequential inference on CPU and MPS")
     comparison.add_argument("--model-size", choices=["tiny", "small", "base"], default="tiny")

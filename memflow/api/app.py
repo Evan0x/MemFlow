@@ -3,7 +3,6 @@
 import asyncio
 import os
 import platform
-import tempfile
 import time
 import uuid
 from collections import deque
@@ -15,6 +14,8 @@ from typing import Optional
 
 import psutil
 from ..device import DeviceBackend, mps_available
+from ..config import EngineConfig, PROFILES
+from ..engine import MemFlowEngine
 
 from .models import available_models
 from .benchmarks import benchmark_payload
@@ -26,15 +27,14 @@ from .schemas import (ConfigCapabilitiesResponse, ConfigFieldCapability, ConfigR
 class _State:
     def __init__(self):
         self.lock = RLock()
-        self.config = {"model": "gpt2", "budget_bytes": 256 * 1024 * 1024, "policy": "adaptive",
-                       "prefetch_depth": 0, "kv_cache": False, "kv_block_size": 16,
-                       "kv_budget_bytes": None, "quantization": "fp32", "device": "cpu",
-                       "telemetry_interval_seconds": 1.0}
+        self.config = {"model": "gpt2", **EngineConfig().to_dict(), "telemetry_interval_seconds": 1.0}
         self.session_id: Optional[str] = None
         self.status = "idle"
         self.future: Optional[Future] = None
         self.stop_event: Optional[Event] = None
         self.adapter = None
+        self.engine = None
+        self.last_engine_snapshot = None
         self.metrics = {}
         self.session = None
         self.next_event_id = 0
@@ -70,6 +70,8 @@ def create_app():
             with state.lock:
                 if state.stop_event is not None:
                     state.stop_event.set()
+                if state.engine is not None:
+                    state.engine.stop()
             await asyncio.to_thread(state.executor.shutdown, wait=True, cancel_futures=True)
 
     app = FastAPI(title="MemFlow API", version="0.1.0", lifespan=lifespan)
@@ -83,7 +85,7 @@ def create_app():
             state.events.append({"id": state.next_event_id, "timestamp": _now(), "event": event,
                                  "session_id": session_id or state.session_id, **details})
             if event in {"token_generated", "model_loading", "inference_loaded", "completed",
-                         "cancelled", "error", "inference_started", "inference_stop_requested"}:
+                         "cancelled", "error", "inference_started", "inference_stop_requested"} or event.startswith("engine_"):
                 for loop, signal in tuple(state.subscribers):
                     try:
                         loop.call_soon_threadsafe(signal.set)
@@ -104,32 +106,35 @@ def create_app():
     def telemetry():
         with state.lock:
             adapter = state.adapter
+            engine = state.engine
             rss = psutil.Process().memory_info().rss
             manager = getattr(adapter, "memory_manager", None)
             kv = getattr(adapter, "kv_cache", None)
             mps = DeviceBackend("mps").memory() if mps_available() else None
+            accounting = engine.memory_snapshot() if engine else None
             hits = manager.cache_hits if manager else None
             misses = manager.cache_misses if manager else None
             registry = []
             if manager:
-                registry = [{"tensor_name": tensor_id, "size_bytes": record.metadata.logical_size_bytes,
-                             "dtype": record.storage_dtype or str(record.metadata.dtype),
-                             "resident": record.resident, "device": record.resident_device,
-                             "access_count": record.access_count,
-                             "pinned": record.pin_count > 0} for tensor_id, record in manager.records.items()]
+                with manager._lock:
+                    registry = [{"tensor_name": tensor_id, "size_bytes": record.metadata.logical_size_bytes,
+                                 "dtype": record.storage_dtype or str(record.metadata.dtype),
+                                 "resident": record.resident, "device": record.resident_device,
+                                 "access_count": record.access_count,
+                                 "pinned": record.pin_count > 0} for tensor_id, record in manager.records.items()]
             metrics = {
                 "process_rss": _metric(rss, "bytes"),
-                "managed_cache": _metric(manager.managed_bytes if manager else None, "bytes", bool(manager), "inference not active" if not manager else None),
+                "managed_cache": _metric(accounting["managed_resident_bytes"] if accounting else None, "bytes", bool(accounting), "inference not active" if not accounting else None),
                 "managed_weight_memory": _metric(manager.managed_bytes if manager else None, "bytes", bool(manager), "inference not active" if not manager else None),
-                "managed_cpu_bytes": _metric(manager.managed_cpu_bytes if manager else None, "bytes", bool(manager), "inference not active" if not manager else None),
-                "managed_mps_bytes": _metric(manager.managed_mps_bytes if manager else None, "bytes", bool(manager), "inference not active" if not manager else None),
+                "managed_cpu_bytes": _metric(accounting["managed_cpu_bytes"] if accounting else None, "bytes", bool(accounting), "inference not active" if not accounting else None),
+                "managed_mps_bytes": _metric(accounting["managed_mps_bytes"] if accounting else None, "bytes", bool(accounting), "inference not active" if not accounting else None),
                 "mps_available": _metric(int(mps_available()), "boolean"),
                 "mps_active": _metric(int(bool(adapter and adapter.backend.name == "mps")), "boolean"),
                 "mps_allocated_bytes": _metric(mps.allocated_bytes if mps else None, "bytes", bool(mps and mps.allocated_bytes is not None), "MPS unavailable or metric unsupported" if mps is None or mps.allocated_bytes is None else None),
                 "mps_driver_allocated_bytes": _metric(mps.driver_allocated_bytes if mps else None, "bytes", bool(mps and mps.driver_allocated_bytes is not None), "MPS unavailable or metric unsupported" if mps is None or mps.driver_allocated_bytes is None else None),
                 "mps_recommended_max_bytes": _metric(mps.recommended_max_bytes if mps else None, "bytes", bool(mps and mps.recommended_max_bytes is not None), "MPS unavailable or metric unsupported" if mps is None or mps.recommended_max_bytes is None else None),
-                "current_budget": _metric(manager.budget_bytes if manager else None, "bytes", bool(manager), "inference not active" if not manager else None),
-                "in_flight_reservations": _metric(manager.reserved_bytes if manager else None, "bytes", bool(manager), "inference not active" if not manager else None),
+                "current_budget": _metric(accounting["budget_bytes"] if accounting else None, "bytes", bool(accounting), "inference not active" if not accounting else None),
+                "in_flight_reservations": _metric(accounting["in_flight_reservations_bytes"] if accounting else None, "bytes", bool(accounting), "inference not active" if not accounting else None),
                 "cache_hits": _metric(hits, "count", bool(manager), "inference not active" if not manager else None),
                 "cache_misses": _metric(misses, "count", bool(manager), "inference not active" if not manager else None),
                 "cache_hit_rate": _metric(hits / (hits + misses) if hits is not None and misses is not None and hits + misses else None, "ratio", bool(manager) and bool(hits is not None and misses is not None and hits + misses), "not enough accesses" if manager else "inference not active"),
@@ -142,16 +147,15 @@ def create_app():
                 "kv_resident": _metric(kv.resident_bytes if kv else None, "bytes", bool(kv), "KV cache disabled" if not kv else None),
                 "kv_offloaded": _metric(kv.offloaded_bytes if kv else None, "bytes", bool(kv), "KV cache disabled" if not kv else None),
             }
+            metrics["managed_committed"] = _metric(accounting["committed_bytes"] if accounting else None, "bytes", bool(accounting), "inference not active" if not accounting else None)
             return TelemetryResponse(timestamp=_now(), session_id=state.session_id, metrics=metrics, registry=registry, events=list(state.events)[-64:])
 
     def run_inference(session_id, request, config, model_path, context_length, stop_event):
         adapter = None
-        storage_dir = None
+        engine = None
         request_started = time.perf_counter()
         try:
             from transformers import AutoTokenizer
-            from ..gpt2 import GPT2Adapter
-            from ..storage import TensorStorage
             emit("model_loading", session_id)
             tokenizer = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
             inputs = tokenizer(request.prompt, return_tensors="pt")["input_ids"]
@@ -165,13 +169,15 @@ def create_app():
                                                 "time_to_first_token": None, "tokens_per_second": None}
                     emit("cancelled", session_id)
                 return
-            storage_dir = tempfile.TemporaryDirectory(prefix="memflow-api-")
-            adapter = GPT2Adapter.from_pretrained(str(model_path), storage=TensorStorage(storage_dir.name),
-                budget_bytes=config["budget_bytes"],
-                policy=config["policy"], prefetch_depth=config["prefetch_depth"], use_kv_cache=config["kv_cache"],
-                kv_block_size=config["kv_block_size"], kv_budget_bytes=config["kv_budget_bytes"],
-                quantization_policy=config["quantization"], device=config["device"])
+            engine = MemFlowEngine(EngineConfig.from_mapping({key: value for key, value in config.items()
+                                                              if key not in {"model", "telemetry_interval_seconds"}}),
+                                   stop_event=stop_event,
+                                   on_event=lambda item: emit(f"engine_{item['event']}", session_id,
+                                                              engine_timestamp=item["timestamp"], **item["details"]))
+            engine.initialize(str(model_path), tokenizer=tokenizer, local_files_only=True)
+            adapter = engine.adapter
             with state.lock:
+                state.engine = engine
                 state.adapter = adapter
                 state.session["runtime"]["resolved_device"] = adapter.backend.name
                 state.session["load_seconds"] = time.perf_counter() - request_started
@@ -234,9 +240,9 @@ def create_app():
                          text_delta=delta, replace_text=decoded if delta is None else None)
                 previous_read, previous_prefetch, previous_evictions = storage_bytes, prefetch_bytes, evictions
 
-            output, _ = adapter.generate(inputs, request.max_new_tokens, stop_event=stop_event,
-                                         temperature=request.temperature, top_k=request.top_k,
-                                         top_p=request.top_p, seed=request.seed, on_token=on_token)
+            output, _ = engine.generate_ids(inputs, request.max_new_tokens,
+                                            temperature=request.temperature, top_k=request.top_k,
+                                            top_p=request.top_p, seed=request.seed, on_token=on_token)
             elapsed = time.perf_counter() - request_started
             generated = max(0, output.shape[1] - inputs.shape[1])
             manager = adapter.memory_manager
@@ -255,6 +261,7 @@ def create_app():
                     "tokens_per_second": state.session.get("tokens_per_second"),
                     "peak_rss_bytes": state.session.get("peak_rss_bytes"),
                     "peak_managed_bytes": manager.peak_managed_bytes,
+                    "managed_total_resident_bytes": engine.memory_snapshot()["managed_resident_bytes"],
                     "cache_hits": hits, "cache_misses": misses,
                     "cache_hit_rate": hits / (hits + misses) if hits + misses else None,
                     "eviction_count": manager.eviction_count,
@@ -273,6 +280,11 @@ def create_app():
                                                        "io_wait_seconds": getattr(adapter.scheduler, "io_wait_seconds", 0.0)}}
                 state.timeline_snapshot = list(adapter.scheduler.timeline[-256:])
                 state.status = "cancelled" if stop_event.is_set() else "completed"
+                state.last_engine_snapshot = {"configuration": engine.configuration(),
+                                              "execution": engine.execution_state(),
+                                              "memory": engine.memory_snapshot(),
+                                              "metrics": engine.metrics_snapshot(),
+                                              "events": engine.events()}
                 emit(state.status, session_id, elapsed_seconds=elapsed, generated_tokens=generated)
         except Exception as exc:
             with state.lock:
@@ -284,15 +296,19 @@ def create_app():
                 emit("error", session_id, message=str(exc))
         finally:
             try:
-                if adapter is not None:
-                    adapter.close()
-                    if adapter.kv_cache is not None:
-                        adapter.kv_cache.clear()
+                if engine is not None:
+                    with state.lock:
+                        if state.last_engine_snapshot is None:
+                            state.last_engine_snapshot = {"configuration": engine.configuration(),
+                                                          "execution": engine.execution_state(),
+                                                          "memory": engine.memory_snapshot(),
+                                                          "metrics": engine.metrics_snapshot(),
+                                                          "events": engine.events()}
+                    engine.close()
             finally:
                 with state.lock:
                     state.adapter = None
-                if storage_dir is not None:
-                    storage_dir.cleanup()
+                    state.engine = None
 
     @app.get("/api/health", response_model=StatusResponse)
     async def health():
@@ -325,17 +341,25 @@ def create_app():
             editable=False, description=description, reason=reason)
         return ConfigCapabilitiesResponse(timestamp=_now(), fields={
             "model": unavailable("Saved default model is GPT-2 small.", "Choose another discovered local GPT-2 checkpoint per inference session in the Playground."),
+            "profile": field("Preset defaults; changing profile resets other engine settings.", choices=list(PROFILES)),
             "policy": field("Resident weight eviction: FIFO favors age; LRU recency; LFU frequency; Adaptive uses observed cost, frequency, urgency and size.", choices=["fifo", "lru", "lfu", "adaptive"]),
-            "budget_bytes": field("Managed weight-cache capacity in bytes. Activations, KV cache and runtime overhead are separate.", minimum=1),
-            "prefetch_depth": field("Zero disables prefetch and predictive scheduling. The GPT-2 adapter uses this value for both prefetch depth and scheduler lookahead.", minimum=0, maximum=12),
-            "kv_cache": field("Retains attention history for incremental generation. KV memory is additional to the weight-cache budget."),
+            "budget_bytes": field("Shared managed weight, resident KV, and transfer-reservation capacity in bytes. Activations and runtime overhead are excluded.", minimum=1),
+            "prefetch_depth": field("Maximum speculative transfer depth; requires predictive scheduling.", minimum=0, maximum=12),
+            "prefetch_enabled": field("Enable background weight loading when capacity can be reserved."),
+            "predictive_scheduling": field("Use execution-order lookahead for speculative loading and lifetime decisions."),
+            "scheduling_lookahead": field("Number of future graph operations considered by the scheduler.", minimum=0, maximum=12),
+            "dynamic_budget": field("Adjust managed capacity from observed system memory pressure; bounded by minimum and maximum."),
+            "min_budget_bytes": field("Minimum adaptive managed capacity. Null defaults to half the initial budget.", minimum=1, nullable=True),
+            "max_budget_bytes": field("Maximum adaptive managed capacity. Null defaults to twice the initial budget.", minimum=1, nullable=True),
+            "budget_cooldown_seconds": field("Minimum time between capacity changes.", minimum=0),
+            "budget_smoothing": field("Smoothing coefficient for memory pressure.", minimum=0, maximum=1),
+            "kv_cache": field("Retains attention history for incremental generation. Resident KV shares the managed capacity with weights."),
             "kv_block_size": field("Tokens per disk-backed KV block. Smaller blocks reduce transfer granularity but increase metadata and I/O operations.", minimum=1, maximum=1024),
-            "kv_budget_bytes": field("Optional RAM capacity for KV blocks. Null uses the weight-cache budget value as the KV limit; this is not a shared total-process budget.", minimum=1, nullable=True),
+            "kv_budget_bytes": field("Optional upper limit for resident KV blocks within the shared managed capacity.", minimum=1, nullable=True),
             "quantization": field("Weight storage representation. FP16 and INT8 reduce storage size but may add conversion cost; GPT-2 INT8 keeps embeddings and normalization in FP16.", choices=["fp32", "fp16", "int8"]),
+            "quantization_enabled": field("Apply the selected storage representation during checkpoint ingestion."),
             "device": field("Compute on CPU or Apple MPS. Auto selects MPS when available, otherwise CPU. Weight cache and process RSS share unified memory on Apple Silicon.", choices=["cpu", "auto"] + (["mps"] if mps_available() else [])),
             "telemetry_interval_seconds": field("WebSocket sampling interval in seconds.", minimum=0.1, maximum=60, requires_restart=False),
-            "scheduling_lookahead": unavailable("Independent scheduler lookahead.", "The GPT-2 adapter currently binds lookahead to prefetch depth."),
-            "dynamic_budget": unavailable("Automatic weight-cache budget adjustment.", "DynamicBudgetController is not wired into API inference sessions."),
             "adaptive_coefficients": unavailable("Adaptive alpha, beta, gamma, delta and epsilon.", "The GPT-2 API constructs AdaptivePolicy with default coefficients; custom values are not passed through."),
             "kv_policy": unavailable("KV-cache eviction policy.", "The GPT-2 adapter currently uses fixed LRU for KV blocks."),
         })
@@ -346,11 +370,20 @@ def create_app():
             if state.future is not None and not state.future.done():
                 raise HTTPException(409, "cannot change configuration during inference")
             updates = request.model_dump(exclude_unset=True)
-            if any(value is None for key, value in updates.items() if key != "kv_budget_bytes"):
-                raise HTTPException(422, "null is only supported for kv_budget_bytes")
+            if any(value is None for key, value in updates.items() if key not in {"kv_budget_bytes", "min_budget_bytes", "max_budget_bytes"}):
+                raise HTTPException(422, "null is only supported for optional budget limits")
             if updates.get("device") == "mps" and not mps_available():
                 raise HTTPException(422, "MPS is unavailable; select CPU or auto")
-            state.config.update(updates)
+            try:
+                base = EngineConfig.from_mapping({key: value for key, value in state.config.items()
+                                                  if key not in {"model", "telemetry_interval_seconds"}})
+                merged = base.updated({key: value for key, value in updates.items()
+                                       if key not in {"model", "telemetry_interval_seconds"}})
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            state.config.update(merged.to_dict())
+            if "telemetry_interval_seconds" in updates:
+                state.config["telemetry_interval_seconds"] = updates["telemetry_interval_seconds"]
             return ConfigResponse(timestamp=_now(), config=dict(state.config))
 
     @app.get("/api/metrics", response_model=TelemetryResponse)
@@ -372,7 +405,21 @@ def create_app():
                     "timeline": list(scheduler.timeline[-256:]) if scheduler is not None else state.timeline_snapshot,
                     "schedule": schedule,
                     "plan": adapter.execution_graph.to_dict() if adapter is not None and hasattr(adapter, "execution_graph") else state.execution_plan,
-                    "events": list(state.events)[-256:]}
+                    "events": list(state.events)[-256:],
+                    "engine_events": state.engine.events() if state.engine is not None else
+                    (state.last_engine_snapshot or {}).get("events", [])}
+
+    @app.get("/api/engine")
+    async def engine_state():
+        with state.lock:
+            engine = state.engine
+            snapshot = state.last_engine_snapshot or {}
+            return {"timestamp": _now(), "session_id": state.session_id,
+                    "configuration": engine.configuration() if engine else snapshot.get("configuration", {key: value for key, value in state.config.items()
+                                                                                                            if key not in {"model", "telemetry_interval_seconds"}}),
+                    "execution": engine.execution_state() if engine else snapshot.get("execution"),
+                    "memory": engine.memory_snapshot() if engine else snapshot.get("memory"),
+                    "metrics": engine.metrics_snapshot() if engine else snapshot.get("metrics")}
 
     @app.get("/api/benchmarks")
     async def benchmarks():
@@ -389,10 +436,13 @@ def create_app():
             if request.model_id not in paths:
                 raise HTTPException(404, "local GPT-2 checkpoint is unavailable; see GET /api/models")
             descriptor = next(item for item in descriptors if item["id"] == request.model_id)
-            runtime = dict(state.config)
-            if request.runtime is not None:
-                runtime.update({key: value for key, value in request.runtime.model_dump().items()
-                                if key != "device" or value is not None})
+            base = EngineConfig.from_mapping({key: value for key, value in state.config.items()
+                                              if key not in {"model", "telemetry_interval_seconds"}})
+            try:
+                runtime = base.updated({key: value for key, value in request.runtime.model_dump(exclude_unset=True).items()
+                                        if value is not None}).to_dict() if request.runtime is not None else base.to_dict()
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
             if runtime["device"] == "mps" and not mps_available():
                 raise HTTPException(422, "MPS is unavailable; select CPU or auto")
             session_id = uuid.uuid4().hex; stop_event = Event()
@@ -405,8 +455,9 @@ def create_app():
                              "time_to_first_token": None, "tokens_per_second": None,
                              "peak_rss_bytes": psutil.Process().memory_info().rss, "kv_history": [], "summary": {},
                              "parameters": request.model_dump(exclude={"prompt", "runtime"}),
-                             "runtime": {key: runtime[key] for key in ("budget_bytes", "policy", "prefetch_depth", "kv_cache", "kv_block_size", "kv_budget_bytes", "quantization", "device")}}
+                             "runtime": dict(runtime)}
             state.execution_plan = None; state.schedule_snapshot = None; state.timeline_snapshot = []
+            state.last_engine_snapshot = None
             emit("inference_started", session_id)
             state.future = state.executor.submit(run_inference, session_id, request, runtime,
                                                   paths[request.model_id], descriptor["context_length"], stop_event)
@@ -418,6 +469,8 @@ def create_app():
             if state.status not in {"running", "cancelling"} or state.stop_event is None:
                 return StatusResponse(timestamp=_now(), session_id=state.session_id, status=state.status, message="no running session")
             state.stop_event.set()
+            if state.engine is not None:
+                state.engine.stop()
             state.status = "cancelling"
             if state.session is not None:
                 state.session["status"] = "cancelling"

@@ -1,5 +1,14 @@
 # MemFlow API
 
+The inference worker now uses `MemFlowEngine`. `GET /api/engine` returns its
+validated configuration, execution state, shared managed memory snapshot, and
+performance counters when a session is active. Values unavailable before model
+initialization are `null`. `/api/config/capabilities` exposes optimization
+profiles, independent scheduler lookahead, feature switches, and dynamic budget
+limits. Resident weights, KV blocks, and in-flight reservations share one
+managed capacity; process RSS remains a separate measurement. See
+[unified_engine.md](unified_engine.md) for lifecycle and limitations.
+
 The optional API is a local orchestration and telemetry layer over existing
 MemFlow components. It does not expose arbitrary filesystem access or shell
 execution.
@@ -78,11 +87,11 @@ The sampling interval is configurable through `POST /api/config` using
 
 The Optimization Policies page keeps an editable draft separate from the saved
 backend configuration. The GPT-2 API supports FIFO, LRU, LFU, Adaptive,
-weight-cache budget, coupled prefetch depth and scheduler lookahead, optional
-KV cache and RAM budget, and FP32/FP16/INT8 weight storage. Independent
-lookahead, dynamic budget control, custom adaptive coefficients, and KV policy
-selection are not wired into this API. These are reported as unavailable by
-the capabilities endpoint. Weight settings take effect after a new
+validated optimization profiles, a shared managed budget, independent
+prefetch depth and scheduler lookahead, optional dynamic capacity control,
+KV cache and RAM limit, and FP32/FP16/INT8 weight storage. Custom adaptive
+coefficients and KV policy selection remain unavailable through this API.
+Weight settings take effect after a new
 model load; existing inference sessions use a snapshot. The recorded benchmark
 comparison uses the small sequential benchmark model, not GPT-2 generation.
 

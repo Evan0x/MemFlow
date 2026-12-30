@@ -79,7 +79,8 @@ For endpoint payloads and configuration constraints, see [api.md](api.md).
    Export the execution plan or timeline as JSON if needed.
 5. Open **Optimization Policies**. Edit the draft, review backend constraints,
    and apply it while inference is idle. Supported settings take effect for
-   the next session. The panel marks controls not wired into this GPT-2 API.
+   the next session. Unsupported adaptive coefficients and KV replacement
+   policy remain marked unavailable by the backend.
 6. Open **Benchmarks** to filter recorded local runs and select comparable
    model, workload, precision, and hardware conditions. Inspect the warning
    panel before comparing runs; export selected rows as CSV or JSON. Importing
@@ -102,9 +103,9 @@ simulated values. No screenshots or video are bundled with this repository.
 The console is a local development UI. GPT-2 is the supported Transformer
 adapter, CPU is the default execution device, Apple MPS is optional, and generation requires local
 weights. A benchmark chart only reflects artifact files that are present;
-the console does not start benchmark jobs. Dynamic budget controls,
-independent scheduling lookahead, and custom adaptive coefficients remain
-unavailable through the current GPT-2 API. Browser telemetry history is
+the console does not start benchmark jobs. Profiles, dynamic managed capacity,
+and independent scheduling lookahead are available. Custom adaptive
+coefficients and KV policy selection remain unavailable. Browser telemetry history is
 bounded and resets on page reload; the backend keeps only the latest session
 and bounded events. The API binds to localhost in the launcher and has no
 authentication; do not expose it on a public interface.

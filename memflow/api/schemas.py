@@ -14,9 +14,19 @@ class Metric(BaseModel):
 class ConfigUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     model: Optional[str] = Field(default=None, pattern=r"^gpt2$")
+    profile: Optional[str] = Field(default=None, pattern=r"^(balanced|memory-saving|low-latency|custom)$")
     budget_bytes: Optional[int] = Field(default=None, gt=0)
     policy: Optional[str] = Field(default=None, pattern=r"^(fifo|lru|lfu|adaptive)$")
     prefetch_depth: Optional[int] = Field(default=None, ge=0, le=12)
+    scheduling_lookahead: Optional[int] = Field(default=None, ge=0, le=12)
+    prefetch_enabled: Optional[bool] = None
+    predictive_scheduling: Optional[bool] = None
+    dynamic_budget: Optional[bool] = None
+    quantization_enabled: Optional[bool] = None
+    min_budget_bytes: Optional[int] = Field(default=None, gt=0)
+    max_budget_bytes: Optional[int] = Field(default=None, gt=0)
+    budget_cooldown_seconds: Optional[float] = Field(default=None, ge=0)
+    budget_smoothing: Optional[float] = Field(default=None, gt=0, le=1)
     kv_cache: Optional[bool] = None
     kv_block_size: Optional[int] = Field(default=None, ge=1, le=1024)
     kv_budget_bytes: Optional[int] = Field(default=None, gt=0)
@@ -35,6 +45,14 @@ class InferenceRuntime(BaseModel):
     kv_budget_bytes: Optional[int] = Field(default=None, gt=0)
     quantization: str = Field(pattern=r"^(fp32|fp16|int8)$")
     device: Optional[str] = Field(default=None, pattern=r"^(cpu|mps|auto)$")
+    profile: Optional[str] = Field(default=None, pattern=r"^(balanced|memory-saving|low-latency|custom)$")
+    scheduling_lookahead: Optional[int] = Field(default=None, ge=0, le=12)
+    prefetch_enabled: Optional[bool] = None
+    predictive_scheduling: Optional[bool] = None
+    dynamic_budget: Optional[bool] = None
+    quantization_enabled: Optional[bool] = None
+    min_budget_bytes: Optional[int] = Field(default=None, gt=0)
+    max_budget_bytes: Optional[int] = Field(default=None, gt=0)
 
 
 class InferenceStart(BaseModel):

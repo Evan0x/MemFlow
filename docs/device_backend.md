@@ -13,13 +13,15 @@ partially executed GPT-2 token, which could corrupt KV history.
 TensorStorage retains CPU-compatible safetensors files. MemoryManager loads
 the stored representation and moves each required resident weight to the
 selected compute device. Eviction releases its managed reference. The same
-logical weight-cache budget governs CPU or MPS resident weights; it does not
-cap total process memory. Quantized INT8/FP16 weights retain their storage
+logical managed budget governs CPU or MPS resident weights, resident KV blocks,
+and in-flight reservations in unified engine sessions; it does not cap total
+process memory. Quantized INT8/FP16 weights retain their storage
 representation in the cache and convert to the requested computation dtype
 on the selected device. INT8 is **dequantized before computation**; this is
 not an INT8 MPS matrix-multiplication implementation. Temporary dequantized
-weights, activations, MPS allocator overhead, and KV history are outside the
-managed weight budget.
+weights, activations, MPS allocator overhead, and temporary reconstructed KV
+attention tensors are outside the managed capacity. Resident KV blocks are
+inside it when attached to the memory manager.
 
 `LayerExecutor` moves its input once and times each layer after MPS
 synchronization. GPT-2 moves token IDs, masks, and block weights to MPS and

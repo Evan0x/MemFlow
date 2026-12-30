@@ -63,6 +63,20 @@ class MemoryManager:
         self.bytes_evicted = 0
         self._lock = RLock()
         self._prefetch_reservations: Dict[str, int] = {}
+        self._kv_cache = None
+
+    def attach_kv_cache(self, cache) -> None:
+        """Coordinate resident KV blocks with weight and transfer capacity."""
+        with self._lock:
+            if self._kv_cache is not None and self._kv_cache is not cache:
+                raise RuntimeError("a memory manager supports one active KV cache")
+            self._kv_cache = cache
+            cache.reclaim_to(max(0, self.budget_bytes - self.current_managed_bytes - self.reserved_bytes))
+
+    def detach_kv_cache(self, cache) -> None:
+        with self._lock:
+            if self._kv_cache is cache:
+                self._kv_cache = None
 
     def is_resident(self, tensor_id: str) -> bool:
         with self._lock:
@@ -74,7 +88,8 @@ class MemoryManager:
             if record.resident or tensor_id in self._prefetch_reservations:
                 return False
             size = record.metadata.logical_size_bytes
-            if size > self.budget_bytes or self.current_managed_bytes + sum(self._prefetch_reservations.values()) + size > self.budget_bytes:
+            kv_bytes = self._kv_cache.resident_bytes if self._kv_cache is not None else 0
+            if size > self.budget_bytes or self.current_managed_bytes + kv_bytes + sum(self._prefetch_reservations.values()) + size > self.budget_bytes:
                 return False
             self._prefetch_reservations[tensor_id] = size
             return True
@@ -118,7 +133,8 @@ class MemoryManager:
             except MemoryError:
                 self.budget_bytes = previous
                 return False
-            return self.current_managed_bytes + self.reserved_bytes <= self.budget_bytes
+            kv_bytes = self._kv_cache.resident_bytes if self._kv_cache is not None else 0
+            return self.current_managed_bytes + kv_bytes + self.reserved_bytes <= self.budget_bytes
 
     @property
     def records(self) -> Dict[str, TensorRecord]:
@@ -217,6 +233,8 @@ class MemoryManager:
         return process_memory()
 
     def _make_room(self, required: int, exclude: Optional[str] = None) -> None:
+        if self._kv_cache is not None:
+            self._kv_cache.reclaim_to(max(0, self.budget_bytes - self.current_managed_bytes - required))
         while self.current_managed_bytes + required > self.budget_bytes:
             excluded_tensor = None
             if exclude is not None and self._records[exclude].resident:

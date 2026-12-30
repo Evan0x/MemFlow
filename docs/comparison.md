@@ -28,8 +28,9 @@ MemFlow stores tensors individually in safetensors files and keeps a persistent
 JSON index. `MemoryManager` tracks resident references and a logical byte
 budget. `LayerExecutor` supports sequential Linear/activation models, while
 `GPT2Adapter` implements GPT-2-specific embeddings, blocks, normalization, tied
-LM head, greedy generation, and optional CPU sampling. Its cache budget covers managed parameters only;
-activations, runtime allocations, and KV state are separate.
+LM head, greedy generation, and optional CPU sampling. In unified GPT-2
+sessions, the managed capacity covers resident weights, resident KV blocks,
+and transfer reservations. Activations and runtime allocations are separate.
 
 Advantages:
 

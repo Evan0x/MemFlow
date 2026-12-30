@@ -16,7 +16,9 @@ Generation runs on CPU by default and on supported Apple MPS when selected.
 By default it recomputes the full context for each
 token. The optional block-based KV cache enables incremental decoding and can
 offload KV blocks to disk; it is not a PagedAttention kernel. The managed
-weight budget excludes activations, KV state, and PyTorch/runtime overhead.
+managed budget includes resident weights and KV blocks plus in-flight
+reservations; it excludes activations, temporary attention tensors, and
+PyTorch/runtime overhead.
 The adapter now also accepts local checkpoint directories containing GPT-2
 configuration and safetensors weights. Its default generation mode remains
 greedy; temperature, top-k, top-p, and a seed enable CPU sampling when passed

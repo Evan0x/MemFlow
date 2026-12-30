@@ -15,6 +15,9 @@ from .predictive_scheduler import PredictiveScheduler, SchedulingDecision
 from .memory_budget import DynamicBudgetController, MemoryPressure, MemoryPressureMonitor
 from .kv_cache import KVBlock, KVCacheManager
 from .quantization import QuantizationManager, QuantizedTensor
+from .config import EngineConfig, PROFILES
+from .engine import MemFlowEngine, EngineEvent
+from .accounting import SharedMemoryAccounting, ManagedMemorySnapshot
 
 __all__ = [
     "DeviceBackend",
@@ -52,4 +55,6 @@ __all__ = [
     "KVCacheManager",
     "QuantizationManager",
     "QuantizedTensor",
+    "EngineConfig", "PROFILES", "MemFlowEngine", "EngineEvent",
+    "SharedMemoryAccounting", "ManagedMemorySnapshot",
 ]

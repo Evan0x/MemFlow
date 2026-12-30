@@ -35,9 +35,10 @@ class Prefetcher:
         with self._lock:
             return self._stats
 
-    def schedule(self, tensor_ids: Iterable[str]) -> None:
+    def schedule(self, tensor_ids: Iterable[str]) -> list[str]:
         if not self.enabled:
-            return
+            return []
+        scheduled = []
         with self._lock:
             for tensor_id in list(tensor_ids)[: self.depth]:
                 if tensor_id in self._futures or self.manager.is_resident(tensor_id):
@@ -45,6 +46,8 @@ class Prefetcher:
                 if not self.manager.reserve_for_prefetch(tensor_id):
                     continue
                 self._futures[tensor_id] = self._executor.submit(self._load, tensor_id)
+                scheduled.append(tensor_id)
+        return scheduled
 
     def adapt(self, available_bytes: int, io_seconds: float, compute_seconds: float) -> None:
         """Adjust depth conservatively from observed slack and overlap."""
