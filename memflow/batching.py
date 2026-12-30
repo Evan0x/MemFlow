@@ -74,7 +74,8 @@ class ContinuousBatchingEngine:
             if len(selected) >= self.max_batch_size:
                 break
             context = session.token_position
-            query = session.token_position if phase == "prefill" or (phase == "decode" and session.kv_cache is None) else 1
+            query = (session.token_position - session.prefix_reused_tokens if phase == "prefill"
+                     else session.token_position if session.kv_cache is None else 1)
             proposed_context = max(max_context, context)
             proposed_query = max(max_query, query)
             slots = (len(selected) + 1) * proposed_context
@@ -108,7 +109,8 @@ class ContinuousBatchingEngine:
                             session.state, session.error = "Failed", str(exc)
             elif self.mode == "sequential":
                 session = items[0][1]
-                query_length = session.token_position if phase == "prefill" or session.kv_cache is None else 1
+                query_length = (session.token_position - session.prefix_reused_tokens if phase == "prefill"
+                                else session.token_position if session.kv_cache is None else 1)
                 context_length = session.token_position
                 if not session.stop_event.is_set():
                     if phase == "prefill":
@@ -156,11 +158,14 @@ class ContinuousBatchingEngine:
         width = max(lengths)
         device = inputs[0].device
         padded = torch.cat([F.pad(item, (0, width - length)) for item, length in zip(inputs, lengths)])
-        attention = torch.cat([F.pad(mask if mask is not None else torch.ones_like(item),
-                                     (0, width - length))
-                               for item, mask, length in zip(inputs, masks, lengths)])
-        positions = torch.cat([F.pad(torch.arange(length, device=device).unsqueeze(0),
-                                     (0, width - length)) for length in lengths])
+        contexts = [session.prefix_reused_tokens + length for session, length in zip(sessions, lengths)]
+        context_width = max(contexts)
+        attention = torch.cat([F.pad(mask if mask is not None else torch.ones((1, context), dtype=torch.long, device=device),
+                                     (0, context_width - context))
+                               for mask, context in zip(masks, contexts)])
+        positions = torch.cat([F.pad(torch.arange(session.prefix_reused_tokens,
+                                                  session.prefix_reused_tokens + length, device=device).unsqueeze(0),
+                                     (0, width - length)) for session, length in zip(sessions, lengths)])
         logits = self.engine.adapter.forward_batch(padded, attention, positions,
                                                     [session.kv_cache for session in sessions], lengths)
         for row, session in enumerate(sessions):
@@ -168,7 +173,7 @@ class ContinuousBatchingEngine:
                 session.finish_prefill(logits[row:row + 1])
             except Exception as exc:
                 session.state, session.error = "Failed", str(exc)
-        self._count_padding(len(sessions), width, lengths, lengths)
+        self._count_padding(len(sessions), width, lengths, contexts)
         return sessions
 
     def _decode(self, items):

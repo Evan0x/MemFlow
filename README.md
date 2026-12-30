@@ -143,6 +143,7 @@ Dynamic fixed/adaptive cache budgets are documented in
 best-effort and does not guarantee prevention of operating-system OOM events.
 
 KV-cache management is opt-in and documented in [docs/kv_cache.md](docs/kv_cache.md).
+Exact-token prefix reuse is opt-in and documented in [docs/prefix_cache.md](docs/prefix_cache.md).
 Fixed-capacity physical blocks, per-sequence block tables, copy-on-write
 sharing, and memory accounting are described in
 [docs/paged_kv_allocator.md](docs/paged_kv_allocator.md). GPT-2 still

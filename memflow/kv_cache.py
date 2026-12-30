@@ -115,6 +115,45 @@ class KVCacheManager:
             raise
 
     @_synchronized
+    def share_prefix_from(self, source, token_count: int) -> None:
+        """Retain complete immutable blocks from a compatible sequence."""
+        if self._tables or self._next_token:
+            raise RuntimeError("target KV sequence is not empty")
+        if self.pool is not source.pool or token_count < 1 or token_count % self.block_size:
+            raise ValueError("prefix requires the same pool and complete blocks")
+        with source._lock:
+            if not source._lengths or any(length < token_count for length in source._lengths.values()):
+                raise ValueError("prefix is incomplete for one or more model layers")
+            count = token_count // self.block_size
+            if any(len(table) < count or any(self.pool.block(pid).used_tokens != self.block_size
+                       for pid in table[:count]) for table in source._tables.values()):
+                raise ValueError("prefix contains an incomplete physical block")
+            try:
+                for layer, table in source._tables.items():
+                    self._tables[layer] = []
+                    for pid in table[:count]:
+                        self.pool.retain(pid)
+                        self._tables[layer].append(pid)
+                    self._lengths[layer] = token_count
+                self._next_token = token_count
+            except Exception:
+                self.clear()
+                raise
+
+    @_synchronized
+    def fork_prefix(self, token_count: int, sequence_id: Optional[str] = None):
+        clone = type(self)(self.storage, self.ram_budget_bytes, self.block_size,
+                           self.policy, self.memory_manager, pool=self.pool, sequence_id=sequence_id)
+        try:
+            clone.share_prefix_from(self, token_count)
+            return clone
+        except Exception:
+            clone.clear()
+            if self.memory_manager is not None:
+                self.memory_manager.detach_kv_cache(clone)
+            raise
+
+    @_synchronized
     def append(self, layer: int, key: torch.Tensor, value: torch.Tensor) -> None:
         if (key.shape != value.shape or key.ndim != 4 or key.shape[0] != 1 or
                 key.shape[2] < 1 or key.dtype != value.dtype):

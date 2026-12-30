@@ -125,6 +125,7 @@ def create_app(max_queue_capacity=None):
             batching = state.batching_engine.snapshot() if state.batching_engine else None
             kv_caches = manager.kv_caches if manager else ()
             pool_stats = manager.kv_pool.snapshot() if manager and manager.kv_pool else None
+            prefix_stats = engine.prefix_cache.snapshot() if engine and engine.prefix_cache else None
             mps = DeviceBackend("mps").memory() if mps_available() else None
             accounting = engine.memory_snapshot() if engine else None
             hits = manager.cache_hits if manager else None
@@ -174,6 +175,13 @@ def create_app(max_queue_capacity=None):
                 "kv_materialization_seconds": _metric(sum(cache.materialization_seconds for cache in kv_caches) if kv_caches else None, "seconds", bool(kv_caches), "KV cache disabled" if not kv_caches else None),
                 "kv_assembly_peak_bytes": _metric(adapter.kv_assembly_peak_bytes if adapter and kv_caches else None, "bytes", bool(adapter and kv_caches), "KV cache disabled" if not kv_caches else None),
                 "kv_assembly_seconds": _metric(adapter.kv_assembly_seconds if adapter and kv_caches else None, "seconds", bool(adapter and kv_caches), "KV cache disabled" if not kv_caches else None),
+                "prefix_hit_rate": _metric(prefix_stats["hit_rate"] if prefix_stats else None, "ratio", bool(prefix_stats and prefix_stats["hit_rate"] is not None), "no prefix lookups" if prefix_stats else "prefix cache disabled"),
+                "prefix_reused_tokens": _metric(prefix_stats["reused_tokens"] if prefix_stats else None, "tokens", bool(prefix_stats), "prefix cache disabled" if not prefix_stats else None),
+                "prefix_avoided_prefill_tokens": _metric(prefix_stats["avoided_prefill_forward_tokens"] if prefix_stats else None, "tokens", bool(prefix_stats), "prefix cache disabled" if not prefix_stats else None),
+                "prefix_shared_block_capacity": _metric(prefix_stats["avoided_duplicate_block_capacity_bytes"] if prefix_stats else None, "bytes", bool(prefix_stats), "prefix cache disabled" if not prefix_stats else None),
+                "prefix_shared_resident_capacity": _metric(prefix_stats["shared_resident_capacity_avoided_bytes"] if prefix_stats else None, "bytes", bool(prefix_stats and prefix_stats["shared_resident_capacity_avoided_bytes"] is not None), "prefix cache disabled" if not prefix_stats else None),
+                "prefix_mean_hit_ttft": _metric(prefix_stats["mean_hit_ttft_seconds"] if prefix_stats else None, "seconds", bool(prefix_stats and prefix_stats["mean_hit_ttft_seconds"] is not None), "no hit samples" if prefix_stats else "prefix cache disabled"),
+                "prefix_mean_miss_ttft": _metric(prefix_stats["mean_miss_ttft_seconds"] if prefix_stats else None, "seconds", bool(prefix_stats and prefix_stats["mean_miss_ttft_seconds"] is not None), "no miss samples" if prefix_stats else "prefix cache disabled"),
                 "active_request_sessions": _metric(state.request_manager.list(limit=1)["active_count"], "count"),
                 "batch_query_utilization": _metric(batching["query_utilization"] if batching else None, "ratio", bool(batching and batching["query_utilization"] is not None), "no batch iterations" if batching else "batch engine not loaded"),
                 "batch_context_utilization": _metric(batching["context_utilization"] if batching else None, "ratio", bool(batching and batching["context_utilization"] is not None), "no batch iterations" if batching else "batch engine not loaded"),
@@ -186,6 +194,7 @@ def create_app(max_queue_capacity=None):
             return TelemetryResponse(timestamp=_now(), session_id=state.session_id, metrics=metrics,
                                      registry=registry, events=list(state.events)[-64:],
                                      kv_pool=pool_stats,
+                                     prefix_cache=prefix_stats,
                                      request_sessions=state.request_manager.list(limit=1)["active_sessions"])
 
     def run_inference(session_id, request, config, model_path, context_length, stop_event):
@@ -604,6 +613,16 @@ def create_app(max_queue_capacity=None):
         with state.lock:
             return ConfigResponse(timestamp=_now(), config=dict(state.config))
 
+    @app.post("/api/prefix-cache/clear")
+    async def clear_prefix_cache():
+        with state.lock:
+            engine = state.engine
+        if engine is None or engine.prefix_cache is None:
+            raise HTTPException(409, "prefix cache is not active")
+        await asyncio.to_thread(engine.clear_prefix_cache)
+        emit("prefix_cache_cleared")
+        return {"timestamp": _now(), "prefix_cache": engine.prefix_cache.snapshot()}
+
     @app.get("/api/config/capabilities", response_model=ConfigCapabilitiesResponse)
     async def config_capabilities():
         def field(description, **kwargs):
@@ -627,6 +646,8 @@ def create_app(max_queue_capacity=None):
             "kv_cache": field("Retains attention history for incremental generation. Resident KV shares the managed capacity with weights."),
             "kv_block_size": field("Tokens per disk-backed KV block. Smaller blocks reduce transfer granularity but increase metadata and I/O operations.", minimum=1, maximum=1024),
             "kv_budget_bytes": field("Optional upper limit for resident KV blocks within the shared managed capacity.", minimum=1, nullable=True),
+            "prefix_cache_enabled": field("Reuse exact-token GPT-2 KV prefixes within one loaded model. Enable only for a trusted single-tenant server."),
+            "prefix_cache_capacity_bytes": field("Maximum retained logical KV block capacity for prefix entries; physical residency still shares the managed budget.", minimum=0),
             "quantization": field("Weight storage representation. FP16 and INT8 reduce storage size but may add conversion cost; GPT-2 INT8 keeps embeddings and normalization in FP16.", choices=["fp32", "fp16", "int8"]),
             "quantization_enabled": field("Apply the selected storage representation during checkpoint ingestion."),
             "device": field("Compute on CPU or Apple MPS. Auto selects MPS when available, otherwise CPU. Weight cache and process RSS share unified memory on Apple Silicon.", choices=["cpu", "auto"] + (["mps"] if mps_available() else [])),

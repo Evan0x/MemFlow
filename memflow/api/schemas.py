@@ -30,6 +30,8 @@ class ConfigUpdate(BaseModel):
     kv_cache: Optional[bool] = None
     kv_block_size: Optional[int] = Field(default=None, ge=1, le=1024)
     kv_budget_bytes: Optional[int] = Field(default=None, gt=0)
+    prefix_cache_enabled: Optional[bool] = None
+    prefix_cache_capacity_bytes: Optional[int] = Field(default=None, ge=0)
     quantization: Optional[str] = Field(default=None, pattern=r"^(fp32|fp16|int8)$")
     device: Optional[str] = Field(default=None, pattern=r"^(cpu|mps|auto)$")
     telemetry_interval_seconds: Optional[float] = Field(default=None, ge=0.1, le=60)
@@ -43,6 +45,8 @@ class InferenceRuntime(BaseModel):
     kv_cache: bool
     kv_block_size: int = Field(ge=1, le=1024)
     kv_budget_bytes: Optional[int] = Field(default=None, gt=0)
+    prefix_cache_enabled: Optional[bool] = None
+    prefix_cache_capacity_bytes: Optional[int] = Field(default=None, ge=0)
     quantization: str = Field(pattern=r"^(fp32|fp16|int8)$")
     device: Optional[str] = Field(default=None, pattern=r"^(cpu|mps|auto)$")
     profile: Optional[str] = Field(default=None, pattern=r"^(balanced|memory-saving|low-latency|custom)$")
@@ -120,6 +124,7 @@ class TelemetryResponse(BaseModel):
     events: List[Dict[str, Any]] = []
     request_sessions: List[Dict[str, Any]] = []
     kv_pool: Optional[Dict[str, Any]] = None
+    prefix_cache: Optional[Dict[str, Any]] = None
 
 
 class SessionResponse(BaseModel):

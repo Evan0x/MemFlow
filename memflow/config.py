@@ -34,6 +34,8 @@ class EngineConfig:
     kv_cache: bool = False
     kv_block_size: int = 16
     kv_budget_bytes: Optional[int] = None
+    prefix_cache_enabled: bool = False
+    prefix_cache_capacity_bytes: int = 64 * 1024 * 1024
     quantization: str = "fp32"
     quantization_enabled: bool = False
     device: str = "cpu"
@@ -54,6 +56,8 @@ class EngineConfig:
             raise ValueError("quantization must be fp32, fp16, or int8")
         if self.budget_bytes <= 0 or self.kv_block_size <= 0 or self.kv_budget_bytes is not None and self.kv_budget_bytes <= 0:
             raise ValueError("cache budgets and KV block size must be positive")
+        if self.prefix_cache_capacity_bytes < 0 or self.prefix_cache_enabled and (not self.kv_cache or self.prefix_cache_capacity_bytes == 0):
+            raise ValueError("prefix caching requires KV caching and positive prefix-cache capacity")
         if not 0 <= self.prefetch_depth <= 12 or not 0 <= self.scheduling_lookahead <= 12:
             raise ValueError("prefetch depth and scheduling lookahead must be between 0 and 12")
         if self.prefetch_enabled and (self.prefetch_depth == 0 or not self.predictive_scheduling):

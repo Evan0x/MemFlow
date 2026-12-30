@@ -17,6 +17,7 @@ from .predictive_scheduler import PredictiveScheduler, SchedulingDecision
 from .memory_budget import DynamicBudgetController, MemoryPressure, MemoryPressureMonitor
 from .kv_cache import KVBlock, KVCacheManager
 from .kv_pool import KVCacheBlock, KVBlockPool
+from .prefix_cache import PrefixCacheManager
 from .quantization import QuantizationManager, QuantizedTensor
 from .config import EngineConfig, PROFILES
 from .engine import MemFlowEngine, EngineEvent
@@ -60,6 +61,7 @@ __all__ = [
     "KVBlock",
     "KVCacheBlock",
     "KVBlockPool",
+    "PrefixCacheManager",
     "KVCacheManager",
     "QuantizationManager",
     "QuantizedTensor",

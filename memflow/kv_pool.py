@@ -209,6 +209,13 @@ class KVBlockPool:
                 victim = min(eligible, key=lambda b: b.last_access if policy == "lru" else b.assigned_at)
                 self._offload(victim)
 
+    def reclaim_free(self):
+        """Release unused resident buffers without disturbing active KV history."""
+        with self._lock:
+            for block in self._blocks.values():
+                if block.ref_count == 0 and block.key is not None:
+                    self._offload(block)
+
     def snapshot(self):
         with self._lock:
             active = [block for block in self._blocks.values() if block.ref_count]
@@ -222,6 +229,8 @@ class KVBlockPool:
                     "free_blocks": sum(map(len, self._free.values())), "shared_blocks": sum(block.ref_count > 1 for block in active),
                     "resident_bytes": resident, "peak_resident_bytes": self.peak_resident_bytes,
                     "free_resident_bytes": resident - active_capacity,
+                    "shared_resident_capacity_avoided_bytes": sum(
+                        (block.ref_count - 1) * block.capacity_bytes for block in active_resident),
                     "materialization_live_bytes": self.materialization_live_bytes,
                     "materialization_peak_bytes": self.materialization_peak_bytes,
                     "logical_unique_bytes": sum(block.logical_bytes for block in active),

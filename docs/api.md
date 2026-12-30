@@ -41,6 +41,9 @@ Endpoints:
 - `GET /api/config/capabilities` — editable fields, choices, limits, reload requirements, and unavailable engine controls.
 - `POST /api/config` — validate and save settings while no inference worker is active. Unknown settings are rejected. `kv_budget_bytes: null` restores the adapter default.
 - `GET /api/metrics` — timestamped memory, cache, inference, and KV metrics.
+- `POST /api/prefix-cache/clear` — release retained prefix KV entries for the loaded engine.
+  `prefix_cache` telemetry reports exact-token reuse and observed first-token latency;
+  see [prefix_cache.md](prefix_cache.md).
 - KV telemetry includes a `kv_pool` snapshot with physical block counts,
   utilization, fragmentation, reuse, copy-on-write, and allocation overhead.
   Contiguous KV materialization and attention assembly metrics are separate

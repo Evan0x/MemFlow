@@ -50,6 +50,7 @@ class InferenceSession:
         self.generated_tokens = 0
         self.token_position = int(self.input_ids.shape[1])
         self.peak_kv_resident_bytes = 0
+        self.prefix_reused_tokens = 0
         self.created_at = time.time()
         self.started_at = None
         self.first_token_at = None
@@ -89,6 +90,16 @@ class InferenceSession:
             self.result = adapter.backend.materialize(self.input_ids)
             self.attention_mask = (adapter.backend.materialize(self.attention_mask)
                                    if self.attention_mask is not None else None)
+            prefix = self.engine.prefix_cache
+            if prefix is not None and prefix.enabled and self.kv_cache is not None:
+                tokens = self.input_ids[0].tolist()
+                self.prefix_reused_tokens = prefix.lookup(tokens, self.kv_cache,
+                                                           self.engine._prefix_identity)
+                if self.prefix_reused_tokens:
+                    self.engine._emit("prefix_hit", request_id=self.session_id,
+                                      reused_tokens=self.prefix_reused_tokens)
+                    mask = torch.ones_like(self.result, dtype=torch.long)
+                    return self.result[:, self.prefix_reused_tokens:], mask
             return self.result, self.attention_mask
 
     def finish_prefill(self, logits):
@@ -96,6 +107,10 @@ class InferenceSession:
             if self.state != "Prefilling":
                 raise RuntimeError("session is not prefilling")
             self._logits = logits.detach().clone()
+            prefix = self.engine.prefix_cache
+            if prefix is not None and prefix.enabled and self.kv_cache is not None:
+                prefix.try_insert(self.input_ids[0].tolist(), self.kv_cache,
+                                  self.engine._prefix_identity)
             self._observe_kv()
             self.state = "Decoding"
 
@@ -150,6 +165,9 @@ class InferenceSession:
             self.token_position += 1
             if self.first_token_at is None:
                 self.first_token_at = time.time()
+                if self.engine.prefix_cache is not None and self.engine.prefix_cache.enabled:
+                    self.engine.prefix_cache.observe_ttft(self.prefix_reused_tokens,
+                                                           self.first_token_at - self.started_at)
             token_id = int(next_token[0, 0])
             if self.generated_tokens >= self.max_new_tokens:
                 self.state = "Completed"
@@ -173,6 +191,7 @@ class InferenceSession:
             return {"session_id": self.session_id, "state": self.state,
                     "error": self.error,
                     "generated_tokens": self.generated_tokens,
+                    "prefix_reused_tokens": self.prefix_reused_tokens,
                     "token_position": self.token_position,
                     "execution_seconds": max(0.0, end - started) if started else None,
                     "time_to_first_token_seconds": self.first_token_at - started if self.first_token_at and started else None,

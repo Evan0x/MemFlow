@@ -3,6 +3,8 @@
 import tempfile
 import time
 import uuid
+import hashlib
+import json
 from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -19,6 +21,7 @@ from .gpt2 import GPT2Adapter
 from .memory_budget import DynamicBudgetController
 from .storage import TensorStorage
 from .session import InferenceSession
+from .prefix_cache import PrefixCacheManager
 
 
 @dataclass(frozen=True)
@@ -52,6 +55,8 @@ class MemFlowEngine:
         self._temporary_storage = None
         self._accounting = None
         self._controller = None
+        self.prefix_cache = None
+        self._prefix_identity = None
         self._last_metrics = None
         self._started_at = None
 
@@ -108,6 +113,19 @@ class MemFlowEngine:
                 kv_budget_bytes=config.kv_budget_bytes,
                 quantization_policy=config.effective_quantization, device=config.device)
             self._adapter = adapter
+            if config.prefix_cache_enabled:
+                checkpoint = Path(adapter._checkpoint)
+                digest = hashlib.sha256()
+                with checkpoint.open("rb") as source:
+                    for chunk in iter(lambda: source.read(4 * 1024 * 1024), b""):
+                        digest.update(chunk)
+                model_config = hashlib.sha256(json.dumps(adapter.config.to_dict(), sort_keys=True, default=str).encode()).hexdigest()
+                self._prefix_identity = (str(checkpoint.resolve()), digest.hexdigest(), model_config,
+                                         config.effective_quantization, str(adapter.computation_dtype),
+                                         adapter.backend.name, config.kv_block_size, "absolute-position-zero", "all-valid-mask")
+                self.prefix_cache = PrefixCacheManager(self._prefix_identity, config.kv_block_size,
+                                                       adapter._blocks, config.prefix_cache_capacity_bytes,
+                                                       pool=adapter.memory_manager.kv_pool)
             adapter.scheduler.lookahead = config.scheduling_lookahead
             adapter.scheduler.enabled = config.predictive_scheduling
             adapter._prefetcher.enabled = config.prefetch_enabled
@@ -179,7 +197,9 @@ class MemFlowEngine:
             with self._execution_lock:
                 output, metrics = adapter.generate(input_ids, max_new_tokens, attention_mask=attention_mask,
                                                    stop_event=self._stop, temperature=temperature,
-                                                   top_k=top_k, top_p=top_p, seed=seed, on_token=token_callback)
+                                                   top_k=top_k, top_p=top_p, seed=seed, on_token=token_callback,
+                                                   prefix_cache=self.prefix_cache,
+                                                   prefix_identity=self._prefix_identity)
             self._last_metrics = metrics
             with self._lock:
                 self._state = "cancelled" if self._stop.is_set() else "ready"
@@ -236,6 +256,11 @@ class MemFlowEngine:
     def configuration(self):
         return self.config.to_dict()
 
+    def clear_prefix_cache(self):
+        with self._execution_lock:
+            if self.prefix_cache is not None:
+                self.prefix_cache.clear()
+
     def execution_state(self):
         adapter = self._adapter
         return {"state": self.state, "session_id": self.session_id,
@@ -262,6 +287,7 @@ class MemFlowEngine:
                 "process_rss_bytes": psutil.Process().memory_info().rss,
                 "memory": self.memory_snapshot(),
                 "kv_pool": manager.kv_pool.snapshot() if manager.kv_pool else None,
+                "prefix_cache": self.prefix_cache.snapshot() if self.prefix_cache else None,
                 "performance": {"cache_hits": hits, "cache_misses": misses,
                                 "cache_hit_rate": hits / (hits + misses) if hits + misses else None,
                                 "eviction_count": manager.eviction_count,
@@ -290,6 +316,7 @@ class MemFlowEngine:
             for session in sessions:
                 session.stop_event.set()
                 session.close()
+            self.clear_prefix_cache()
             with self._lock:
                 if self._state in {"loading", "running"}:
                     raise RuntimeError("wait for model loading or generation to finish before closing the engine")
@@ -297,6 +324,8 @@ class MemFlowEngine:
                 self._adapter = None
                 self._accounting = None
                 self._controller = None
+                self.prefix_cache = None
+                self._prefix_identity = None
                 self._tokenizer = None
                 self._state = "closed"
         if adapter is not None:

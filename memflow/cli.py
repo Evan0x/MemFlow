@@ -74,6 +74,8 @@ def build_parser():
     inference.add_argument("--kv-cache", action=argparse.BooleanOptionalAction, default=None, help="enable incremental disk-backed KV reuse")
     inference.add_argument("--kv-block-size", type=int)
     inference.add_argument("--kv-budget-bytes", type=int, default=None)
+    inference.add_argument("--prefix-cache-enabled", action=argparse.BooleanOptionalAction, default=None)
+    inference.add_argument("--prefix-cache-capacity-bytes", type=int)
     inference.add_argument("--quantization", choices=["fp32", "fp16", "int8"])
     inference.add_argument("--quantization-enabled", action=argparse.BooleanOptionalAction, default=None)
     inference.add_argument("--device", choices=["cpu", "mps", "auto"],

@@ -110,16 +110,22 @@ class GPT2Adapter:
 
     def _ingest_checkpoint(self) -> None:
         with safe_open(self._checkpoint, framework="pt", device="cpu") as source:
-            keys = list(source.keys())
+            keys = set(source.keys())
             required = self._required_keys()
-            missing = [key for key in required if key not in keys and key != "lm_head.weight"]
+            def checkpoint_key(name):
+                if name in keys:
+                    return name
+                if name.startswith("transformer.") and name[len("transformer."):] in keys:
+                    return name[len("transformer."):]
+                return None
+            missing = [key for key in required if checkpoint_key(key) is None and key != "lm_head.weight"]
             if missing:
                 raise ValueError(f"checkpoint is missing GPT-2 tensors: {missing[:3]}")
             for key in required:
                 if key == "lm_head.weight":
                     self._ids[key] = self._ids["transformer.wte.weight"]
                     continue
-                item = self.quantization.save(source.get_tensor(key), self._representation(key))
+                item = self.quantization.save(source.get_tensor(checkpoint_key(key)), self._representation(key))
                 self.memory_manager.register_offloaded(item.tensor_id)
                 self._ids[key] = item.tensor_id
         if hasattr(self.memory_manager.policy, "set_execution_order"):
@@ -395,7 +401,8 @@ class GPT2Adapter:
                  attention_mask: Optional[torch.Tensor] = None, stop_event=None,
                  temperature: float = 1.0, top_k: int = 0, top_p: float = 1.0,
                  seed: Optional[int] = None,
-                 on_token: Optional[Callable[[int, int, float, float], None]] = None):
+                 on_token: Optional[Callable[[int, int, float, float], None]] = None,
+                 prefix_cache=None, prefix_identity=None):
         """Generate with optional CPU sampling and per-token progress callbacks."""
         if max_new_tokens < 1 or temperature <= 0 or top_k < 0 or not 0 < top_p <= 1 or seed is not None and seed < 0:
             raise ValueError("invalid generation parameters")
@@ -406,21 +413,34 @@ class GPT2Adapter:
         result = self.backend.materialize(input_ids)
         if attention_mask is not None:
             attention_mask = self.backend.materialize(attention_mask)
+        reusable = (prefix_cache is not None and prefix_cache.enabled and self.kv_cache is not None and result.shape[0] == 1
+                    and (attention_mask is None or bool(torch.all(attention_mask == 1))))
+        prompt_tokens = input_ids[0].detach().cpu().tolist() if reusable else None
+        reused = prefix_cache.lookup(prompt_tokens, self.kv_cache, prefix_identity) if reusable else 0
         generated = 0
         for step in range(max_new_tokens):
             if stop_event is not None and stop_event.is_set():
                 break
-            current = result if self.kv_cache is None or self.kv_cache.sequence_length == 0 else result[:, -1:]
+            if step == 0 and reused:
+                current = result[:, reused:]
+            elif self.kv_cache is None or self.kv_cache.sequence_length == 0:
+                current = result
+            else:
+                current = result[:, -1:]
             current_mask = attention_mask
             if self.kv_cache is not None:
                 current_mask = torch.ones(result.shape[0], result.shape[1], dtype=torch.long, device=result.device)
             logits = self.forward(current, current_mask)
+            if step == 0 and reusable:
+                prefix_cache.try_insert(prompt_tokens, self.kv_cache, prefix_identity)
             next_token = self.sample_next(logits, temperature, top_k, top_p, generator, sample)
             result = torch.cat([result, next_token], dim=1)
             self.backend.synchronize()
             generated += 1
             if first is None:
                 first = time.perf_counter() - start
+                if reusable:
+                    prefix_cache.observe_ttft(reused, first)
             if on_token is not None:
                 on_token(int(next_token[0, 0]), generated, time.perf_counter() - start, first)
         self.backend.synchronize()
