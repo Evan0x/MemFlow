@@ -1,6 +1,7 @@
 """Memory-constrained sequential model execution."""
 
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Dict, List
 
@@ -13,6 +14,7 @@ from .storage import TensorStorage
 from .prefetch import Prefetcher
 from .execution_graph import ExecutionGraph
 from .predictive_scheduler import PredictiveScheduler
+from .device import DeviceBackend
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,7 @@ class LayerExecutionStats:
     loading_seconds: float
     computation_seconds: float
     managed_bytes: int
+    device: str = "cpu"
 
 
 @dataclass(frozen=True)
@@ -43,9 +46,10 @@ class LayerExecutor:
     }
 
     def __init__(self, model: nn.Sequential, storage: TensorStorage, budget_bytes: int,
-                 policy="fifo"):
+                 policy="fifo", device: str = "cpu"):
         self.storage = storage
-        self.memory_manager = MemoryManager(budget_bytes, storage=storage, policy=policy)
+        self.backend = DeviceBackend(device)
+        self.memory_manager = MemoryManager(budget_bytes, storage=storage, policy=policy, device=self.backend)
         self._layers: List[_Layer] = []
         for layer in model:
             if isinstance(layer, nn.Linear):
@@ -88,7 +92,7 @@ class LayerExecutor:
 
     def execute(self, inputs: torch.Tensor) -> torch.Tensor:
         """Run all layers in their original order and return the output."""
-        output = inputs
+        output = self.backend.materialize(inputs)
         self.last_stats: List[LayerExecutionStats] = []
         for index, layer in enumerate(self._layers):
             if hasattr(self.memory_manager.policy, "set_execution_position"):
@@ -100,29 +104,37 @@ class LayerExecutor:
                     self.scheduler.wait(layer.bias_id)
             loading_started = time.perf_counter()
             if layer.kind == "linear":
-                weight = self.memory_manager.retrieve(layer.weight_id)
-                bias = self.memory_manager.retrieve(layer.bias_id) if layer.bias_id else None
-                loading_seconds = time.perf_counter() - loading_started
-                self.scheduler.prepare(index)
-                compute_started = time.perf_counter()
+                weight = bias = None
                 try:
-                    with torch.inference_mode():
-                        output = F.linear(output, weight, bias)
+                    with ExitStack() as pinned:
+                        weight = pinned.enter_context(self.memory_manager.pin(layer.weight_id))
+                        bias = pinned.enter_context(self.memory_manager.pin(layer.bias_id)) if layer.bias_id else None
+                        self.backend.synchronize()
+                        loading_seconds = time.perf_counter() - loading_started
+                        self.scheduler.prepare(index)
+                        compute_started = time.perf_counter()
+                        with torch.inference_mode():
+                            output = self.backend.run("linear", F.linear, output, weight, bias)
+                        self.backend.synchronize()
+                        computation_seconds = time.perf_counter() - compute_started
                 finally:
                     if bias is not None:
                         self.memory_manager.release(layer.bias_id)
                     self.memory_manager.release(layer.weight_id)
+                    weight = bias = None
             else:
                 loading_seconds = time.perf_counter() - loading_started
                 compute_started = time.perf_counter()
                 with torch.inference_mode():
-                    output = getattr(F, layer.kind)(output)
+                    output = self.backend.run(layer.kind, getattr(F, layer.kind), output)
+                self.backend.synchronize()
+                computation_seconds = time.perf_counter() - compute_started
             self.last_stats.append(LayerExecutionStats(
-                index, layer.kind, loading_seconds, time.perf_counter() - compute_started,
-                self.memory_manager.managed_bytes))
+                index, layer.kind, loading_seconds, computation_seconds,
+                self.memory_manager.managed_bytes, self.backend.name))
             self.prefetcher.adapt(self.memory_manager.budget_bytes - self.memory_manager.managed_bytes,
-                                  loading_seconds, time.perf_counter() - compute_started)
-            self.scheduler.revise(index, time.perf_counter() - compute_started, loading_seconds)
+                                  loading_seconds, computation_seconds)
+            self.scheduler.revise(index, computation_seconds, loading_seconds)
             self.scheduler.evict_expired(index)
         return output
 

@@ -25,7 +25,7 @@ The dashboard uses `http://127.0.0.1:8000` by default. Set
 Endpoints:
 
 - `GET /api/health` — service and inference status.
-- `GET /api/system` — host, Python, CPU, and total-memory information.
+- `GET /api/system` — host, Python, CPU, total-memory, and CPU/MPS availability information.
 - `GET /api/models` — supported model descriptors.
 - `GET /api/inference/session` — current or last session snapshot, generated text, bounded KV samples, events, and final metrics.
 - `GET /api/config` — saved configuration for the next inference session.
@@ -45,7 +45,8 @@ Endpoints:
 The inference start request accepts `model_id`, `prompt`, `max_new_tokens`,
 `temperature`, `top_k`, `top_p`, optional `seed`, and optional per-session
 `runtime` settings (`budget_bytes`, `policy`, `prefetch_depth`, `kv_cache`,
-`kv_block_size`, optional `kv_budget_bytes`, `quantization`). Defaults in the
+`kv_block_size`, optional `kv_budget_bytes`, `quantization`, optional `device`
+set to `cpu`, `mps`, or `auto`). Defaults in the
 Python adapter remain greedy. Non-default sampling parameters use CPU
 multinomial sampling; a seed uses a local PyTorch generator. The API validates
 the tokenized prompt plus requested output against the checkpoint context.
@@ -96,3 +97,12 @@ modification timestamps are displayed separately. MemFlow's recorded latency
 standard deviation is unavailable because the runner times all repeats as one
 aggregate. Dynamic-budget, quantization accuracy, KV growth, and GPT-2 token
 metrics appear only when imported or future datasets contain measurements.
+
+The `device` configuration and runtime override select CPU (default), Apple
+MPS when explicitly available, or `auto` (MPS if available, otherwise CPU).
+`GET /api/config/capabilities` omits explicit MPS from device choices when
+unavailable. Telemetry exposes `managed_cpu_bytes`, `managed_mps_bytes`,
+`mps_available`, `mps_active`, and available PyTorch MPS allocated, driver,
+and recommended-maximum counters. These overlap with process RSS on Apple
+Silicon unified memory and must not be summed. See
+[device_backend.md](device_backend.md).

@@ -19,6 +19,7 @@ class MemoryPressure:
     reserved_bytes: int
     available_ratio: float
     allocation_pressure: float
+    mps_driver_allocated_bytes: Optional[int] = None
 
 
 class MemoryPressureMonitor:
@@ -30,12 +31,13 @@ class MemoryPressureMonitor:
     def sample(self) -> MemoryPressure:
         virtual = psutil.virtual_memory()
         rss = psutil.Process().memory_info().rss
+        mps_driver = self.manager.backend.memory().driver_allocated_bytes
         available_ratio = virtual.available / max(virtual.total, 1)
         allocation_pressure = max(1.0 - available_ratio,
-                                 (rss + self.manager.reserved_bytes) / max(virtual.total, 1))
+                                 (max(rss, mps_driver or 0) + self.manager.reserved_bytes) / max(virtual.total, 1))
         return MemoryPressure(time.time(), virtual.available, virtual.total, rss,
                               self.manager.managed_bytes, self.manager.reserved_bytes,
-                              available_ratio, allocation_pressure)
+                              available_ratio, allocation_pressure, mps_driver)
 
 
 class DynamicBudgetController:
@@ -68,11 +70,12 @@ class DynamicBudgetController:
 
     def update(self, scheduler=None) -> MemoryPressure:
         pressure = self.monitor.sample()
+        observed_ratio = min(pressure.available_ratio, max(0.0, 1.0 - pressure.allocation_pressure))
         if self.smoothed_available_ratio is None:
-            self.smoothed_available_ratio = pressure.available_ratio
+            self.smoothed_available_ratio = observed_ratio
         else:
             a = self.smoothing
-            self.smoothed_available_ratio = a * pressure.available_ratio + (1 - a) * self.smoothed_available_ratio
+            self.smoothed_available_ratio = a * observed_ratio + (1 - a) * self.smoothed_available_ratio
         old = self.manager.budget_bytes
         target = old
         reason = "fixed_mode" if self.mode == "fixed" else "within_hysteresis"

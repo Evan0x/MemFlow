@@ -8,13 +8,13 @@ equivalent benchmark conditions.
 
 MemFlow is a Python research implementation focused on explicit, disk-backed
 tensor storage, a byte-budgeted resident tensor cache, pluggable eviction, and
-sequential CPU execution. The other systems below optimize different parts of
+sequential CPU or supported Apple MPS execution. The other systems below optimize different parts of
 the deployment stack: device placement, distributed parameter sharding,
 large-model CPU/NVMe offload, or quantized native inference.
 
 | System | Primary architecture | Memory strategy | Typical hardware |
 |---|---|---|---|
-| MemFlow | Python tensor storage + manager + model adapters | Local safetensors, byte-budgeted resident cache, FIFO/LRU/LFU/adaptive eviction, optional prefetch | CPU in this release |
+| MemFlow | Python tensor storage + manager + model adapters | Local safetensors, byte-budgeted resident cache, FIFO/LRU/LFU/adaptive eviction, optional prefetch | CPU; Apple MPS when available |
 | Hugging Face Accelerate | PyTorch device-placement/offload utilities | Module/device maps, CPU and disk offload, hooks, optional checkpoint sharding | CPU, CUDA, and other PyTorch-supported accelerators |
 | FlexGen | Inference scheduler for large Transformer models | Places weights, activations, and KV cache across GPU, CPU, and DRAM/NVMe with a cost model | GPU + CPU/NVMe systems |
 | DeepSpeed ZeRO-Inference | DeepSpeed runtime integration | Keeps model weights partitioned/offloaded and streams them to compute devices layer by layer | Primarily multi-GPU/CPU offload deployments |
@@ -40,7 +40,7 @@ Advantages:
 
 Limitations:
 
-- CPU-only in this release and GPT-2 is the only real Transformer adapter.
+- CPU and Apple MPS are supported; GPT-2 is the only real Transformer adapter.
 - Generation recomputes context by default; optional block-based KV reuse has separate RAM and disk costs.
 - Per-tensor files and Python scheduling add overhead.
 - Logical bytes read do not prove physical SSD reads because OS/filesystem
@@ -80,7 +80,7 @@ GPU memory by keeping weights in CPU memory or NVMe and moving the required
 layers to GPUs. Its natural setting is distributed or accelerator-backed
 inference, with integration into DeepSpeed's partitioning and execution model.
 
-MemFlow currently has no GPU transfer path, distributed process group, or
+MemFlow has an Apple MPS transfer path but no CUDA backend, distributed process group, or
 parameter partitioning. It is therefore complementary in scope rather than a
 drop-in replacement for ZeRO-Inference.
 

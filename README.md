@@ -1,6 +1,6 @@
 # MemFlow
 
-MemFlow is a focused Python package for running CPU tensor workloads when a complete model or tensor set should not remain resident in RAM. It stores tensors as safe, disk-backed `safetensors`, enforces a configurable resident memory budget, and loads parameters on demand.
+MemFlow is a focused Python package for running CPU and supported Apple MPS tensor workloads when a complete model or tensor set should not remain resident in memory. It stores tensors as safe, disk-backed `safetensors`, enforces a configurable resident memory budget, and loads parameters on demand.
 
 ## Problem
 
@@ -11,6 +11,7 @@ Model parameters can exceed application memory even when only a small portion is
 ```mermaid
 flowchart LR
     CLI[Argparse CLI] --> Exec[LayerExecutor / GPT2Adapter]
+    Exec --> Device[CPU / Apple MPS backend]
     Exec --> MM[MemoryManager]
     MM --> Policy[FIFO / LRU / LFU / AdaptivePolicy]
     MM --> PF[Prefetcher]
@@ -158,11 +159,34 @@ demonstrate a universally superior eviction policy.
 
 ## Hardware requirements
 
-MemFlow currently targets CPU execution. Required RAM depends on activations and the cache budget; disk space must hold checkpoints and tensor files. The CLI can download GPT-2 weights on first use. The local dashboard uses only checkpoints already present in `models/<name>/` or the Hugging Face cache.
+Required memory depends on activations and the cache budget; disk space must hold checkpoints and tensor files. The CLI can download GPT-2 weights on first use. The local dashboard uses only checkpoints already present in `models/<name>/` or the Hugging Face cache.
+CPU is the default. Apple MPS execution requires an Apple Silicon Mac with a
+PyTorch build reporting MPS available. The `auto` device selects MPS when
+available and CPU otherwise. Explicit MPS requests fail when unavailable.
+Both devices use the same physical unified memory on Apple Silicon. See
+[docs/device_backend.md](docs/device_backend.md) for metrics and limitations.
+
+```bash
+memflow infer "MemFlow is" --device mps --budget-bytes 268435456
+memflow compare-devices --model-size tiny --budget-bytes 1048576 \
+  --warmups 2 --repeats 5 --output results/device-comparison.json
+```
+
+An actual local comparison on 2026-12-29 used an Apple Silicon Mac with 16 GB
+unified memory, macOS 27.3.1, Python 3.13.12, and PyTorch 2.16.0. The same
+tiny sequential model, weights, input, FIFO policy, 1 MiB weight budget,
+batch size 8, two warm-ups, and five measured runs were used in separate
+processes. Synchronized mean inference latency was **0.748 ms on CPU** and
+**6.264 ms on MPS**; sampled peak RSS was **221.2 MB** and **389.9 MB**,
+respectively. Maximum output difference was **2.98e-8**. This tiny workload
+is dominated by transfer and launch overhead and does not predict GPT-2 or
+larger-model performance. No MPS speedup is claimed.
+The [measured JSON record](docs/mps_device_comparison.json) includes the full
+settings, environment, and unrounded values.
 
 ## Limitations
 
-GPT-2 is the only real Transformer architecture supported. Generation recomputes the full context by default; an optional block-based KV cache supports incremental decoding. Cache budgets cover managed parameters only; activations, KV state, and Python/PyTorch runtime overhead are excluded. The adaptive policy is experimental and has not been claimed superior without benchmark evidence. GPU execution, universal model compatibility, and cloud infrastructure are not implemented.
+GPT-2 is the only real Transformer architecture supported. Generation recomputes the full context by default; an optional block-based KV cache supports incremental decoding. Cache budgets cover managed parameters only; activations, KV state, dequantization temporaries, and Python/PyTorch runtime overhead are excluded. The adaptive policy is experimental and has not been claimed superior without benchmark evidence. CUDA, universal model compatibility, and cloud infrastructure are not implemented. Unsupported MPS operations fail with an explicit instruction to rerun on CPU.
 
 ## Future development
 

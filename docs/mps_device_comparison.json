@@ -1,0 +1,51 @@
+{
+  "recorded_at": 1798601778.177613,
+  "environment": {
+    "python": "3.13.12",
+    "pytorch": "2.16.0",
+    "os": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu": "arm",
+    "logical_cpus": 10,
+    "memory_bytes": 17179869184,
+    "mps_available": true
+  },
+  "settings": {
+    "model_size": "tiny",
+    "budget_bytes": 1048576,
+    "batch_size": 8,
+    "warmups": 2,
+    "repeats": 5,
+    "seed": 1234,
+    "policy": "fifo",
+    "prefetch_depth": 0
+  },
+  "measurements": [
+    {
+      "device": "cpu",
+      "latency_seconds": 0.0007483833993319422,
+      "latency_stddev_seconds": 6.468902964629714e-05,
+      "peak_rss_bytes": 221200384,
+      "peak_managed_bytes": 4224,
+      "mps_memory": {
+        "allocated_bytes": null,
+        "driver_allocated_bytes": null,
+        "recommended_max_bytes": null
+      }
+    },
+    {
+      "device": "mps",
+      "latency_seconds": 0.006263583600230049,
+      "latency_stddev_seconds": 0.0004461100101893279,
+      "peak_rss_bytes": 389922816,
+      "peak_managed_bytes": 4224,
+      "mps_memory": {
+        "allocated_bytes": 256,
+        "driver_allocated_bytes": 8880128,
+        "recommended_max_bytes": 12713115648
+      }
+    }
+  ],
+  "max_absolute_output_difference": 2.9802322387695312e-08,
+  "notes": "Separate processes; synchronized execution; sampled RSS. CPU and MPS use shared physical memory on Apple Silicon."
+}

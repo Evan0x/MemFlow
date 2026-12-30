@@ -72,14 +72,19 @@ class QuantizationManager:
                                record["representation"], record["scale"], record["original_bytes"],
                                record["compressed_bytes"], len(json.dumps(record).encode()), record.get("reconstruction_error", 0.0))
 
-    def materialize(self, tensor_id: str, computation_dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    def materialize(self, tensor_id: str, computation_dtype: torch.dtype = torch.float32,
+                    stored_tensor: Optional[torch.Tensor] = None) -> torch.Tensor:
         record = self._metadata[tensor_id]
+        stored = (stored_tensor if stored_tensor is not None else
+                  self.manager.retrieve(tensor_id) if self.manager is not None else
+                  self.storage.load(tensor_id).materialize())
         started = time.perf_counter()
-        stored = self.manager.retrieve(tensor_id) if self.manager is not None else self.storage.load(tensor_id).materialize()
         if record["representation"] == "int8":
             tensor = stored.to(computation_dtype) * float(record["scale"])
         else:
             tensor = stored.to(computation_dtype)
+        if self.manager is not None:
+            self.manager.backend.synchronize()
         elapsed = time.perf_counter() - started
         self.dequantization_seconds += elapsed
         self.temporary_dequantization_bytes += tensor.numel() * tensor.element_size()

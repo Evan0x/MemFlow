@@ -21,6 +21,7 @@ class ConfigUpdate(BaseModel):
     kv_block_size: Optional[int] = Field(default=None, ge=1, le=1024)
     kv_budget_bytes: Optional[int] = Field(default=None, gt=0)
     quantization: Optional[str] = Field(default=None, pattern=r"^(fp32|fp16|int8)$")
+    device: Optional[str] = Field(default=None, pattern=r"^(cpu|mps|auto)$")
     telemetry_interval_seconds: Optional[float] = Field(default=None, ge=0.1, le=60)
 
 
@@ -33,6 +34,7 @@ class InferenceRuntime(BaseModel):
     kv_block_size: int = Field(ge=1, le=1024)
     kv_budget_bytes: Optional[int] = Field(default=None, gt=0)
     quantization: str = Field(pattern=r"^(fp32|fp16|int8)$")
+    device: Optional[str] = Field(default=None, pattern=r"^(cpu|mps|auto)$")
 
 
 class InferenceStart(BaseModel):

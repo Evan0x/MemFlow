@@ -1,5 +1,6 @@
-"""Public API for MemFlow tensor storage and CPU memory-constrained inference."""
+"""Public API for MemFlow tensor storage and memory-constrained inference."""
 
+from .device import DeviceBackend, DeviceMemory, mps_available
 from .metadata import TensorMetadata
 from .profiler import ProcessMemory, process_memory
 from .tensor_inspection import inspect_tensor
@@ -16,6 +17,9 @@ from .kv_cache import KVBlock, KVCacheManager
 from .quantization import QuantizationManager, QuantizedTensor
 
 __all__ = [
+    "DeviceBackend",
+    "DeviceMemory",
+    "mps_available",
     "ProcessMemory",
     "TensorMetadata",
     "inspect_tensor",

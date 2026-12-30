@@ -29,7 +29,7 @@ function download(name: string, content: string, type: string) {
 }
 
 export function PlaygroundPage() {
-  const { connection, health, models, config, telemetry, session, startPending, startInference, stopInference } = useRuntimeStore()
+  const { connection, health, models, system, config, telemetry, session, startPending, startInference, stopInference } = useRuntimeStore()
   const [caps, setCaps] = useState<ConfigCapabilitiesResponse | null>(null)
   const [prompt, setPrompt] = useState(session?.prompt || 'MemFlow is')
   const [modelId, setModelId] = useState(session?.model_id || 'gpt2')
@@ -45,6 +45,7 @@ export function PlaygroundPage() {
   const [kvBlock, setKvBlock] = useState(String(session?.runtime.kv_block_size ?? 16))
   const [kvBudget, setKvBudget] = useState(session?.runtime.kv_budget_bytes == null ? '' : String(session.runtime.kv_budget_bytes))
   const [quantization, setQuantization] = useState(session?.runtime.quantization || 'fp32')
+  const [device, setDevice] = useState(session?.runtime.device || 'cpu')
   const [message, setMessage] = useState('')
   const [now, setNow] = useState(Date.now() / 1000)
   const initialized = useRef(Boolean(session))
@@ -60,6 +61,7 @@ export function PlaygroundPage() {
     setKvBlock(String(value.kv_block_size ?? 16))
     setKvBudget(value.kv_budget_bytes == null ? '' : String(value.kv_budget_bytes))
     setQuantization(String(value.quantization || 'fp32'))
+    setDevice(String(value.device || 'cpu'))
     initialized.current = true
   }, [config])
   useEffect(() => {
@@ -71,7 +73,7 @@ export function PlaygroundPage() {
   const selected = models?.models.find(item => item.id === modelId)
   const active = health?.status === 'running' || health?.status === 'cancelling' || session?.status === 'running' || session?.status === 'cancelling'
   const locked = active || startPending
-  const canStart = connection === 'connected' && Boolean(selected?.available) && Boolean(caps) && Boolean(config) && prompt.trim().length > 0 && !locked
+  const canStart = connection === 'connected' && Boolean(selected?.available) && Boolean(caps) && Boolean(config) && prompt.trim().length > 0 && !locked && (device !== 'mps' || (system?.system.device_backends as Record<string, boolean> | undefined)?.mps === true)
   const sameSessionMetrics = connection === 'connected' && telemetry?.session_id === session?.session_id ? telemetry?.metrics : undefined
   const metric = (key: string) => { const value = sameSessionMetrics?.[key]; return value?.available ? value.value : null }
   const summary = session?.summary || {}
@@ -89,7 +91,7 @@ export function PlaygroundPage() {
       const fields = caps.fields
       const limits = (key: string) => ({ min: fields[key]?.minimum ?? 0, max: fields[key]?.maximum ?? Number.MAX_SAFE_INTEGER })
       const weight = limits('budget_bytes'), depth = limits('prefetch_depth'), block = limits('kv_block_size'), kvLimit = limits('kv_budget_bytes')
-      if (!fields.policy?.choices?.includes(policy) || !fields.quantization?.choices?.includes(quantization)) throw new Error('Unsupported optimization setting.')
+      if (!fields.policy?.choices?.includes(policy) || !fields.quantization?.choices?.includes(quantization) || !fields.device?.choices?.includes(device)) throw new Error('Unsupported optimization setting.')
       const runtime: InferenceRuntime = {
         budget_bytes: numeric(budget, 'Weight budget', weight.min, weight.max),
         policy,
@@ -98,6 +100,7 @@ export function PlaygroundPage() {
         kv_block_size: numeric(kvBlock, 'KV block size', block.min, block.max),
         kv_budget_bytes: kvBudget.trim() ? numeric(kvBudget, 'KV RAM budget', kvLimit.min, kvLimit.max) : null,
         quantization,
+        device,
       }
       const request: InferenceStart = {
         model_id: modelId, prompt, runtime,
@@ -115,12 +118,13 @@ export function PlaygroundPage() {
   const exportName = `memflow-${session?.session_id.slice(0, 8) || 'session'}`
 
   return <div className="mx-auto max-w-[1700px] space-y-5 p-5 sm:p-8">
-    <div><p className="text-xs font-medium uppercase tracking-[0.18em] text-violet-400">CPU inference experiment</p><h1 className="mt-2 text-2xl font-semibold tracking-tight">Inference Playground</h1><p className="mt-2 text-sm text-zinc-500">Run the local MemFlow GPT-2 adapter and inspect generation, memory, and scheduling as they occur.</p></div>
+    <div><p className="text-xs font-medium uppercase tracking-[0.18em] text-violet-400">Local inference experiment</p><h1 className="mt-2 text-2xl font-semibold tracking-tight">Inference Playground</h1><p className="mt-2 text-sm text-zinc-500">Run the local MemFlow GPT-2 adapter and inspect generation, memory, and scheduling as they occur.</p></div>
     {connection !== 'connected' && <p role="alert" className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">Backend disconnected. Generation controls are unavailable; the last displayed output is retained.</p>}
     <div className="grid gap-5 xl:grid-cols-[minmax(360px,0.85fr)_minmax(0,1.4fr)]">
       <div className="space-y-5">
-        <Panel title="Model and prompt" description="Only server-discovered GPT-2 safetensors checkpoints can run."><div className="space-y-4"><Control label="Model"><select className={control} value={modelId} disabled={locked || connection !== 'connected'} onChange={event => setModelId(event.target.value)}>{!models?.models.length && <option value="gpt2">Waiting for models</option>}{models?.models.map(model => <option key={model.id} value={model.id} disabled={!model.available}>{model.label} · {model.available ? model.source : 'checkpoint missing'}</option>)}</select></Control>{selected?.available ? <p className="text-xs text-zinc-500">CPU · context {selected.context_length ?? 'unknown'} tokens · {selected.source}</p> : <p className="text-xs leading-5 text-amber-300">No complete local GPT-2 checkpoint found. Place config.json, model.safetensors, and tokenizer files in models/gpt2/ or cache GPT-2 with Hugging Face Hub.</p>}<Control label="Prompt"><textarea className={`${control} min-h-44 resize-y font-sans leading-6`} value={prompt} disabled={locked} onChange={event => setPrompt(event.target.value)} spellCheck={false} placeholder="Enter the prompt to tokenize and execute locally." /></Control></div></Panel>
+        <Panel title="Model and prompt" description="Only server-discovered GPT-2 safetensors checkpoints can run."><div className="space-y-4"><Control label="Model"><select className={control} value={modelId} disabled={locked || connection !== 'connected'} onChange={event => setModelId(event.target.value)}>{!models?.models.length && <option value="gpt2">Waiting for models</option>}{models?.models.map(model => <option key={model.id} value={model.id} disabled={!model.available}>{model.label} · {model.available ? model.source : 'checkpoint missing'}</option>)}</select></Control>{selected?.available ? <p className="text-xs text-zinc-500">{device.toUpperCase()} · context {selected.context_length ?? 'unknown'} tokens · {selected.source}</p> : <p className="text-xs leading-5 text-amber-300">No complete local GPT-2 checkpoint found. Place config.json, model.safetensors, and tokenizer files in models/gpt2/ or cache GPT-2 with Hugging Face Hub.</p>}<Control label="Prompt"><textarea className={`${control} min-h-44 resize-y font-sans leading-6`} value={prompt} disabled={locked} onChange={event => setPrompt(event.target.value)} spellCheck={false} placeholder="Enter the prompt to tokenize and execute locally." /></Control></div></Panel>
         <Panel title="Generation parameters" description="Defaults use greedy decoding. Sampling activates when temperature, top-k, top-p, or seed differs from the defaults."><div className="grid gap-4 sm:grid-cols-2"><NumberControl label="Maximum new tokens" value={maxTokens} onChange={setMaxTokens} disabled={locked} min={1} max={Math.min(4096, selected?.context_length || 4096)} /><NumberControl label="Temperature" value={temperature} onChange={setTemperature} disabled={locked} min={0.000001} max={5} step="0.1" /><NumberControl label="Top-k (0 = off)" value={topK} onChange={setTopK} disabled={locked} min={0} max={50257} /><NumberControl label="Top-p" value={topP} onChange={setTopP} disabled={locked} min={0.000001} max={1} step="0.05" /><NumberControl label="Random seed (optional)" value={seed} onChange={setSeed} disabled={locked} min={0} max={Number.MAX_SAFE_INTEGER} /></div></Panel>
+        <Panel title="Computation device" description="CPU is the default; auto selects MPS only when available. MPS failures require a fresh CPU run."><Control label="Device"><select className={control} value={device} disabled={locked} onChange={event => setDevice(event.target.value)}>{(caps?.fields.device?.choices || ['cpu', 'mps', 'auto']).map(value => <option key={String(value)} value={String(value)} disabled={value === 'mps' && (system?.system.device_backends as Record<string, boolean> | undefined)?.mps !== true}>{String(value).toUpperCase()}</option>)}</select></Control><p className="mt-3 text-xs text-zinc-400">MPS available: {(system?.system.device_backends as Record<string, boolean> | undefined)?.mps === true ? 'yes' : 'no or unknown'}. CPU and MPS use shared physical memory.</p></Panel>
         <Panel title="Memory and optimization" description="These controls apply only to this run; saved settings remain in Optimization Policies."><div className="grid gap-4 sm:grid-cols-2"><NumberControl label="Weight cache (bytes)" value={budget} onChange={setBudget} disabled={locked} min={caps?.fields.budget_bytes?.minimum ?? 1} /><Control label="Eviction policy"><select className={control} value={policy} onChange={event => setPolicy(event.target.value)} disabled={locked}>{(caps?.fields.policy?.choices || ['fifo', 'lru', 'lfu', 'adaptive']).map(value => <option key={String(value)} value={String(value)}>{String(value).toUpperCase()}</option>)}</select></Control><NumberControl label="Prefetch depth / lookahead" value={prefetchDepth} onChange={setPrefetchDepth} disabled={locked} min={0} max={caps?.fields.prefetch_depth?.maximum ?? 12} /><Control label="Weight storage"><select className={control} value={quantization} onChange={event => setQuantization(event.target.value)} disabled={locked}>{(caps?.fields.quantization?.choices || ['fp32', 'fp16', 'int8']).map(value => <option key={String(value)} value={String(value)}>{String(value).toUpperCase()}</option>)}</select></Control></div><label className="mt-4 flex items-center gap-2 text-xs text-zinc-300"><input type="checkbox" checked={kvCache} disabled={locked} onChange={event => setKvCache(event.target.checked)} className="accent-violet-500" />Enable incremental KV cache</label>{kvCache && <div className="mt-4 grid gap-4 sm:grid-cols-2"><NumberControl label="KV block size (tokens)" value={kvBlock} onChange={setKvBlock} disabled={locked} min={caps?.fields.kv_block_size?.minimum ?? 1} max={caps?.fields.kv_block_size?.maximum ?? 1024} /><NumberControl label="KV RAM budget (bytes, optional)" value={kvBudget} onChange={setKvBudget} disabled={locked} min={caps?.fields.kv_budget_bytes?.minimum ?? 1} /></div>}<p className="mt-4 text-xs leading-5 text-zinc-500">Weight-cache capacity excludes activations, KV state and Python/PyTorch overhead. Depth 0 disables predictive prefetch. <Link to="/policies" className="text-violet-400 hover:underline">Policy details</Link></p></Panel>
         <div className="flex flex-wrap items-center gap-3"><button type="button" disabled={!canStart} onClick={() => void start()} className="inline-flex items-center gap-2 rounded-md bg-violet-500 px-4 py-2 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-40"><Play size={15}/>{startPending ? 'Starting…' : 'Start Generation'}</button><button type="button" disabled={!active || health?.status === 'cancelling'} onClick={() => void stop()} className="inline-flex items-center gap-2 rounded-md border border-zinc-700 px-4 py-2 text-sm text-zinc-300 disabled:cursor-not-allowed disabled:opacity-40"><Square size={14}/>Stop Generation</button><span className="mono text-xs text-zinc-500">{session?.status || health?.status || 'idle'}</span></div>
         {message && <p role="status" className="break-words text-xs text-amber-300">{message}</p>}

@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from ..device import mps_available
+
 
 def _model_root() -> Path:
     project = Path(__file__).resolve().parents[2]
@@ -34,6 +36,7 @@ def available_models() -> Tuple[List[Dict], Dict[str, Path]]:
     """Return descriptors and server-resolved paths; clients cannot supply paths."""
     models: List[Dict] = []
     paths: Dict[str, Path] = {}
+    devices = "cpu,mps" if mps_available() else "cpu"
     root = _model_root()
     if root.is_dir():
         for directory in sorted(root.iterdir()):
@@ -45,7 +48,7 @@ def available_models() -> Tuple[List[Dict], Dict[str, Path]]:
                 continue
             model_id = f"local:{directory.name}"
             models.append({"id": model_id, "label": directory.name, "supported": True,
-                           "available": True, "source": "local models directory", "device": "cpu", **info})
+                           "available": True, "source": "local models directory", "device": devices, **info})
             paths[model_id] = directory
 
     try:
@@ -57,12 +60,12 @@ def available_models() -> Tuple[List[Dict], Dict[str, Path]]:
                 if info is not None:
                     paths["gpt2"] = directory
                     models.insert(0, {"id": "gpt2", "label": "GPT-2 small", "supported": True,
-                                      "available": True, "source": "local Hugging Face cache", "device": "cpu", **info})
+                                      "available": True, "source": "local Hugging Face cache", "device": devices, **info})
                     break
     except ImportError:
         pass
     if "gpt2" not in paths:
         models.insert(0, {"id": "gpt2", "label": "GPT-2 small", "supported": True,
-                          "available": False, "source": "local Hugging Face cache", "device": "cpu",
+                          "available": False, "source": "local Hugging Face cache", "device": devices,
                           "reason": "Complete local checkpoint and tokenizer not found"})
     return models, paths

@@ -1,7 +1,8 @@
-"""Initial Hugging Face GPT-2 integration for CPU managed inference."""
+"""Hugging Face GPT-2 integration for managed CPU and Apple MPS inference."""
 
 import json
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
@@ -18,6 +19,7 @@ from .execution_graph import ExecutionGraph
 from .predictive_scheduler import PredictiveScheduler
 from .kv_cache import KVCacheManager
 from .quantization import QuantizationManager
+from .device import DeviceBackend
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,11 @@ class GenerationMetrics:
     kv_resident_bytes: int = 0
     kv_offloaded_bytes: int = 0
     kv_retrieval_seconds: float = 0.0
+    device: str = "cpu"
+    managed_cpu_peak_bytes: int = 0
+    managed_mps_peak_bytes: int = 0
+    mps_allocated_bytes: Optional[int] = None
+    mps_driver_allocated_bytes: Optional[int] = None
 
 
 class GPT2Adapter:
@@ -37,11 +44,13 @@ class GPT2Adapter:
     def __init__(self, config, checkpoint: Path, storage: TensorStorage, budget_bytes: int,
                  policy="fifo", prefetch_depth: int = 0, use_kv_cache: bool = False,
                  kv_block_size: int = 16, kv_budget_bytes: Optional[int] = None,
-                 quantization_policy="fp32", computation_dtype: torch.dtype = torch.float32):
+                 quantization_policy="fp32", computation_dtype: torch.dtype = torch.float32,
+                 device: str = "cpu"):
         self.config = config
         self.storage = storage
         self._checkpoint = str(checkpoint)
-        self.memory_manager = MemoryManager(budget_bytes, storage=storage, policy=policy)
+        self.backend = DeviceBackend(device)
+        self.memory_manager = MemoryManager(budget_bytes, storage=storage, policy=policy, device=self.backend)
         self.quantization = QuantizationManager(storage, self.memory_manager)
         self.quantization_policy = quantization_policy
         self.computation_dtype = computation_dtype
@@ -64,7 +73,7 @@ class GPT2Adapter:
                         prefetch_depth: int = 0, cache_dir: Optional[str] = None,
                         use_kv_cache: bool = False, kv_block_size: int = 16,
                         kv_budget_bytes: Optional[int] = None, quantization_policy="fp32",
-                        computation_dtype: torch.dtype = torch.float32):
+                        computation_dtype: torch.dtype = torch.float32, device: str = "cpu"):
         """Download/read a public GPT-2 config and safetensors checkpoint."""
         try:
             from huggingface_hub import hf_hub_download
@@ -84,7 +93,7 @@ class GPT2Adapter:
         if config.model_type != "gpt2":
             raise ValueError("only GPT-2 checkpoints are supported")
         return cls(config, Path(checkpoint), storage or TensorStorage(), budget_bytes, policy, prefetch_depth,
-                   use_kv_cache, kv_block_size, kv_budget_bytes, quantization_policy, computation_dtype)
+                   use_kv_cache, kv_block_size, kv_budget_bytes, quantization_policy, computation_dtype, device)
 
     def _representation(self, key: str) -> str:
         if isinstance(self.quantization_policy, dict):
@@ -123,8 +132,8 @@ class GPT2Adapter:
         keys.extend(["transformer.ln_f.weight", "transformer.ln_f.bias", "lm_head.weight"])
         return keys
 
-    def _tensor(self, key: str) -> torch.Tensor:
-        return self.quantization.materialize(self._ids[key], self.computation_dtype)
+    def _tensor(self, key: str, stored_tensor: Optional[torch.Tensor] = None) -> torch.Tensor:
+        return self.quantization.materialize(self._ids[key], self.computation_dtype, stored_tensor)
 
     def _build_graph(self) -> ExecutionGraph:
         graph = ExecutionGraph()
@@ -158,6 +167,12 @@ class GPT2Adapter:
 
     def forward(self, input_ids: torch.Tensor, attention_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Run GPT-2 inference; KV reuse is opt-in and otherwise full-context."""
+        input_ids = self.backend.materialize(input_ids)
+        if attention_mask is not None:
+            attention_mask = self.backend.materialize(attention_mask)
+        return self.backend.run("GPT-2 forward", self._forward, input_ids, attention_mask)
+
+    def _forward(self, input_ids: torch.Tensor, attention_mask: Optional[torch.Tensor]) -> torch.Tensor:
         batch, sequence = input_ids.shape
         past_length = self.kv_cache.sequence_length if self.kv_cache is not None else 0
         positions = torch.arange(past_length, past_length + sequence, device=input_ids.device).unsqueeze(0).expand(batch, -1)
@@ -167,6 +182,7 @@ class GPT2Adapter:
             hidden = hidden + F.embedding(positions, self._tensor("transformer.wpe.weight"))
             self.memory_manager.release(self._ids["transformer.wpe.weight"])
             for i in range(self._blocks):
+                loading_started = time.perf_counter()
                 if hasattr(self.memory_manager.policy, "set_execution_position"):
                     self.memory_manager.policy.set_execution_position(i)
                 prefix = f"transformer.h.{i}"
@@ -176,34 +192,47 @@ class GPT2Adapter:
                         f"{prefix}.mlp.c_fc.bias", f"{prefix}.mlp.c_proj.weight", f"{prefix}.mlp.c_proj.bias"]
                 for key in keys:
                     self.scheduler.wait(self._ids[key])
-                p = {key: self._tensor(key) for key in keys}
-                self.scheduler.prepare(i + 3)
-                norm = F.layer_norm(hidden, (self.config.n_embd,), p[keys[0]], p[keys[1]], self.config.layer_norm_epsilon)
-                qkv = F.linear(norm, p[keys[2]].T, p[keys[3]]).split(self.config.n_embd, dim=-1)
-                q, k, v = [x.view(batch, sequence, self.config.n_head, -1).transpose(1, 2) for x in qkv]
-                if self.kv_cache is not None and past_length:
-                    past_k, past_v = self.kv_cache.get(i, 0, past_length)
-                    k_all, v_all = torch.cat([past_k, k], dim=2), torch.cat([past_v, v], dim=2)
-                else:
-                    k_all, v_all = k, v
-                if self.kv_cache is not None:
-                    self.kv_cache.append(i, k, v)
-                total_length = k_all.shape[2]
-                scores = (q @ k_all.transpose(-2, -1)) / (q.size(-1) ** 0.5)
-                key_positions = torch.arange(total_length, device=input_ids.device)
-                query_positions = torch.arange(past_length, past_length + sequence, device=input_ids.device)
-                causal = key_positions.unsqueeze(0) > query_positions.unsqueeze(1)
-                scores = scores.masked_fill(causal, torch.finfo(scores.dtype).min)
-                if attention_mask is not None:
-                    scores = scores.masked_fill(attention_mask[:, None, None, :total_length] == 0, torch.finfo(scores.dtype).min)
-                attn = torch.softmax(scores, dim=-1) @ v_all
-                attn = attn.transpose(1, 2).contiguous().view(batch, sequence, self.config.n_embd)
-                hidden = hidden + F.linear(attn, p[keys[4]].T, p[keys[5]])
-                norm = F.layer_norm(hidden, (self.config.n_embd,), p[keys[6]], p[keys[7]], self.config.layer_norm_epsilon)
-                mlp = F.gelu(F.linear(norm, p[keys[8]].T, p[keys[9]]), approximate="tanh")
-                hidden = hidden + F.linear(mlp, p[keys[10]].T, p[keys[11]])
-                self._release(keys)
-                self.scheduler.revise(i, 0.0, 0.0)
+                p = {}
+                with ExitStack() as pins:
+                    pins.callback(self._release, keys)
+                    try:
+                        for key in keys:
+                            stored = pins.enter_context(self.memory_manager.pin(self._ids[key]))
+                            p[key] = self._tensor(key, stored)
+                        self.backend.synchronize()
+                        loading_seconds = time.perf_counter() - loading_started
+                        self.scheduler.prepare(i + 3)
+                        compute_started = time.perf_counter()
+                        norm = F.layer_norm(hidden, (self.config.n_embd,), p[keys[0]], p[keys[1]], self.config.layer_norm_epsilon)
+                        qkv = F.linear(norm, p[keys[2]].T, p[keys[3]]).split(self.config.n_embd, dim=-1)
+                        q, k, v = [x.view(batch, sequence, self.config.n_head, -1).transpose(1, 2) for x in qkv]
+                        if self.kv_cache is not None and past_length:
+                            past_k, past_v = self.kv_cache.get(i, 0, past_length)
+                            k_all, v_all = torch.cat([past_k.to(self.backend.device), k], dim=2), torch.cat([past_v.to(self.backend.device), v], dim=2)
+                        else:
+                            k_all, v_all = k, v
+                        if self.kv_cache is not None:
+                            self.kv_cache.append(i, k, v)
+                        total_length = k_all.shape[2]
+                        scores = (q @ k_all.transpose(-2, -1)) / (q.size(-1) ** 0.5)
+                        key_positions = torch.arange(total_length, device=input_ids.device)
+                        query_positions = torch.arange(past_length, past_length + sequence, device=input_ids.device)
+                        causal = key_positions.unsqueeze(0) > query_positions.unsqueeze(1)
+                        scores = scores.masked_fill(causal, torch.finfo(scores.dtype).min)
+                        if attention_mask is not None:
+                            scores = scores.masked_fill(attention_mask[:, None, None, :total_length] == 0, torch.finfo(scores.dtype).min)
+                        attn = torch.softmax(scores, dim=-1) @ v_all
+                        attn = attn.transpose(1, 2).contiguous().view(batch, sequence, self.config.n_embd)
+                        hidden = hidden + F.linear(attn, p[keys[4]].T, p[keys[5]])
+                        norm = F.layer_norm(hidden, (self.config.n_embd,), p[keys[6]], p[keys[7]], self.config.layer_norm_epsilon)
+                        mlp = F.gelu(F.linear(norm, p[keys[8]].T, p[keys[9]]), approximate="tanh")
+                        hidden = hidden + F.linear(mlp, p[keys[10]].T, p[keys[11]])
+                        self.backend.synchronize()
+                        compute_seconds = time.perf_counter() - compute_started
+                    finally:
+                        p.clear()
+                        stored = None
+                self.scheduler.revise(i, compute_seconds, loading_seconds)
                 self.scheduler.evict_expired(i + 3)
             final = F.layer_norm(hidden, (self.config.n_embd,), self._tensor("transformer.ln_f.weight"),
                                  self._tensor("transformer.ln_f.bias"), self.config.layer_norm_epsilon)
@@ -233,7 +262,9 @@ class GPT2Adapter:
         generator = torch.Generator(device="cpu").manual_seed(seed) if seed is not None else None
         start = time.perf_counter()
         first = None
-        result = input_ids
+        result = self.backend.materialize(input_ids)
+        if attention_mask is not None:
+            attention_mask = self.backend.materialize(attention_mask)
         generated = 0
         for step in range(max_new_tokens):
             if stop_event is not None and stop_event.is_set():
@@ -245,7 +276,7 @@ class GPT2Adapter:
             logits = self.forward(current, current_mask)
             next_logits = logits[:, -1, :]
             if sample:
-                next_logits = next_logits / temperature
+                next_logits = next_logits.float().cpu() / temperature
                 if top_k:
                     threshold = torch.topk(next_logits, min(top_k, next_logits.shape[-1]), dim=-1).values[:, -1:]
                     next_logits = next_logits.masked_fill(next_logits < threshold, float("-inf"))
@@ -255,21 +286,29 @@ class GPT2Adapter:
                     remove = sorted_probs.cumsum(dim=-1) - sorted_probs > top_p
                     sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
                     next_logits = torch.full_like(next_logits, float("-inf")).scatter_(1, sorted_indices, sorted_logits)
-                next_token = torch.multinomial(torch.softmax(next_logits, dim=-1), 1, generator=generator)
+                next_token = torch.multinomial(torch.softmax(next_logits, dim=-1), 1, generator=generator).to(self.backend.device)
             else:
                 next_token = next_logits.argmax(dim=-1, keepdim=True)
             result = torch.cat([result, next_token], dim=1)
+            self.backend.synchronize()
             generated += 1
             if first is None:
                 first = time.perf_counter() - start
             if on_token is not None:
                 on_token(int(next_token[0, 0]), generated, time.perf_counter() - start, first)
+        self.backend.synchronize()
         elapsed = time.perf_counter() - start
         cache = self.kv_cache
+        device_memory = self.backend.memory()
+        peak_managed = self.memory_manager.peak_managed_bytes
         metrics = GenerationMetrics(first or 0.0, (generated - 1) / max(elapsed - (first or 0.0), 1e-9) if generated > 1 else 0.0,
                                     self.memory_manager.process_memory(),
                                     cache.logical_bytes if cache else 0,
                                     cache.resident_bytes if cache else 0,
                                     cache.offloaded_bytes if cache else 0,
-                                    cache.retrieval_seconds if cache else 0.0)
-        return result, metrics
+                                    cache.retrieval_seconds if cache else 0.0,
+                                    self.backend.name,
+                                    peak_managed if self.backend.name == "cpu" else 0,
+                                    peak_managed if self.backend.name == "mps" else 0,
+                                    device_memory.allocated_bytes, device_memory.driver_allocated_bytes)
+        return result.cpu(), metrics

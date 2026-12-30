@@ -12,14 +12,17 @@ reuses the same storage ID instead of saving a second copy. Transformer blocks
 preserve GPT-2's layer norms, residual paths, causal mask, positional
 embeddings, and optional attention mask.
 
-Generation is CPU-only. By default it recomputes the full context for each
+Generation runs on CPU by default and on supported Apple MPS when selected.
+By default it recomputes the full context for each
 token. The optional block-based KV cache enables incremental decoding and can
 offload KV blocks to disk; it is not a PagedAttention kernel. The managed
 weight budget excludes activations, KV state, and PyTorch/runtime overhead.
 The adapter now also accepts local checkpoint directories containing GPT-2
 configuration and safetensors weights. Its default generation mode remains
 greedy; temperature, top-k, top-p, and a seed enable CPU sampling when passed
-to `generate()` or the local inference API.
+to `generate()` or the local inference API. On MPS, sampling uses CPU logits
+and KV blocks remain CPU/disk-backed; attention history is transferred back
+to MPS as required. See [device_backend.md](device_backend.md).
 
 Example:
 

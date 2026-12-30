@@ -100,7 +100,7 @@ simulated values. No screenshots or video are bundled with this repository.
 ## Current limitations
 
 The console is a local development UI. GPT-2 is the supported Transformer
-adapter, CPU is the supported execution device, and generation requires local
+adapter, CPU is the default execution device, Apple MPS is optional, and generation requires local
 weights. A benchmark chart only reflects artifact files that are present;
 the console does not start benchmark jobs. Dynamic budget controls,
 independent scheduling lookahead, and custom adaptive coefficients remain

@@ -28,6 +28,7 @@ memflow infer "MemFlow is" --quantization int8 --max-new-tokens 32
 ```
 
 Quantization reduces storage and managed-cache bytes, but dequantization adds
-CPU work and temporary memory. Reconstruction error is tensor- and model-
+CPU or MPS conversion work and temporary memory. INT8 storage is dequantized
+before computation rather than using an INT8 MPS matmul. Reconstruction error is tensor- and model-
 dependent; users should compare logits or generated outputs for their workload.
 INT4 is intentionally not implemented.

@@ -14,6 +14,7 @@ from .metadata import TensorMetadata
 from .profiler import ProcessMemory, process_memory
 from .storage import TensorStorage
 from .eviction import EvictionPolicy, make_policy
+from .device import DeviceBackend
 
 
 @dataclass
@@ -29,22 +30,29 @@ class TensorRecord:
     storage_dtype: Optional[str] = None
     computation_dtype: Optional[str] = None
     dequantization_seconds: float = 0.0
+    device_transfer_seconds: float = 0.0
+    device_transfer_count: int = 0
 
     @property
     def resident(self) -> bool:
         return self.tensor is not None
+
+    @property
+    def resident_device(self) -> Optional[str]:
+        return str(self.tensor.device) if self.tensor is not None else None
 
 
 class MemoryManager:
     """Keep registered tensors within a logical-byte resident memory budget."""
 
     def __init__(self, budget_bytes: int, storage: Optional[TensorStorage] = None,
-                 policy: Union[str, EvictionPolicy] = "fifo"):
+                 policy: Union[str, EvictionPolicy] = "fifo", device: Union[str, DeviceBackend] = "cpu"):
         if budget_bytes <= 0:
             raise ValueError("budget_bytes must be greater than zero")
         self.budget_bytes = budget_bytes
         self.storage = storage or TensorStorage()
         self.policy = make_policy(policy)
+        self.backend = device if isinstance(device, DeviceBackend) else DeviceBackend(device)
         self._records: Dict[str, TensorRecord] = {}
         self._fifo: Deque[str] = deque()
         self.current_managed_bytes = 0
@@ -86,6 +94,14 @@ class MemoryManager:
             return self.current_managed_bytes
 
     @property
+    def managed_cpu_bytes(self) -> int:
+        return self.managed_bytes if self.backend.name == "cpu" else 0
+
+    @property
+    def managed_mps_bytes(self) -> int:
+        return self.managed_bytes if self.backend.name == "mps" else 0
+
+    @property
     def reserved_bytes(self) -> int:
         with self._lock:
             return sum(self._prefetch_reservations.values())
@@ -95,10 +111,12 @@ class MemoryManager:
         if budget_bytes <= 0:
             raise ValueError("budget_bytes must be greater than zero")
         with self._lock:
+            previous = self.budget_bytes
             self.budget_bytes = budget_bytes
             try:
                 self._make_room(self.reserved_bytes)
             except MemoryError:
+                self.budget_bytes = previous
                 return False
             return self.current_managed_bytes + self.reserved_bytes <= self.budget_bytes
 
@@ -116,10 +134,12 @@ class MemoryManager:
             if metadata_bytes > self.budget_bytes:
                 raise MemoryError(f"tensor requires {metadata_bytes} bytes, larger than budget {self.budget_bytes}")
             tensor_id = self.storage.save(tensor, tensor_id)
-            record = TensorRecord(metadata=self.storage.load(tensor_id).metadata, tensor=tensor)
+            self._make_room(metadata_bytes + self.reserved_bytes)
+            resident = self.backend.materialize(tensor)
+            self.backend.synchronize()
+            record = TensorRecord(metadata=self.storage.load(tensor_id).metadata, tensor=resident)
             self._records[tensor_id] = record
             self._fifo.append(tensor_id)
-            self._make_room(metadata_bytes + self.reserved_bytes, exclude=tensor_id)
             self.current_managed_bytes += metadata_bytes
             self.peak_managed_bytes = max(self.peak_managed_bytes, self.current_managed_bytes)
             return tensor_id
@@ -145,7 +165,15 @@ class MemoryManager:
                     raise MemoryError(f"tensor requires {size} bytes, larger than budget {self.budget_bytes}")
                 self._make_room(size + self.reserved_bytes)
                 started = time.perf_counter()
-                record.tensor = self.storage.load(tensor_id).materialize()
+                loaded = self.storage.load(tensor_id).materialize()
+                transfer_started = time.perf_counter()
+                resident = self.backend.materialize(loaded)
+                self.backend.synchronize()
+                if self.backend.name == "mps":
+                    record.device_transfer_seconds += time.perf_counter() - transfer_started
+                    record.device_transfer_count += 1
+                del loaded
+                record.tensor = resident
                 if hasattr(self.policy, "observe_reload"):
                     self.policy.observe_reload(tensor_id, time.perf_counter() - started)
                 self.current_managed_bytes += size
