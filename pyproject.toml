@@ -19,7 +19,7 @@ dependencies = [
 gpt2 = ["transformers>=4.40", "huggingface-hub>=0.20"]
 benchmark = ["matplotlib>=3.7"]
 all = ["transformers>=4.40", "huggingface-hub>=0.20", "matplotlib>=3.7"]
-api = ["fastapi>=0.110", "uvicorn>=0.29"]
+api = ["fastapi>=0.110", "uvicorn>=0.29", "websockets>=12"]
 
 [project.scripts]
 memflow = "memflow.cli:main"

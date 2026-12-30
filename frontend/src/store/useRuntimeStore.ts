@@ -3,32 +3,64 @@ import { api } from '../lib/api'
 import type { ConfigResponse, ExecutionResponse, InferenceSession, InferenceStart, ModelsResponse, StatusResponse, SystemResponse, TelemetryResponse } from '../types/api'
 
 type Connection = 'connected' | 'disconnected' | 'checking'
+type Stream = 'connecting' | 'connected' | 'disconnected'
 interface RuntimeState {
-  connection: Connection; error: string | null; health: StatusResponse | null; system: SystemResponse | null
+  connection: Connection; stream: Stream; error: string | null; health: StatusResponse | null; system: SystemResponse | null
   models: ModelsResponse | null; config: ConfigResponse | null; telemetry: TelemetryResponse | null
   session: InferenceSession | null; startPending: boolean
-  execution: ExecutionResponse | null; history: Array<{ time: number; rss: number; managed: number }>
-  refresh: () => Promise<void>; applyTelemetry: (telemetry: TelemetryResponse) => void; applySession: (session: InferenceSession | null) => void
+  execution: ExecutionResponse | null; history: Array<{ time: number; rss: number; managed: number | null }>
+  refresh: () => Promise<void>; poll: () => Promise<void>; applyTelemetry: (telemetry: TelemetryResponse) => void; applySession: (session: InferenceSession | null) => void
   startInference: (request: InferenceStart) => Promise<StatusResponse>; stopInference: () => Promise<void>
   updateConfig: (config: Record<string, unknown>) => Promise<void>
 }
 
+let refreshPending = false
+let pollPending = false
+
 export const useRuntimeStore = create<RuntimeState>((set, get) => ({
-  connection: 'checking', error: null, health: null, system: null, models: null, config: null, telemetry: null, execution: null, session: null, startPending: false, history: [],
+  connection: 'checking', stream: 'connecting', error: null, health: null, system: null, models: null, config: null, telemetry: null, execution: null, session: null, startPending: false, history: [],
   refresh: async () => {
+    if (refreshPending) return
+    refreshPending = true
     try {
       const [health, system, models, config, telemetry, execution, session] = await Promise.all([api.health(), api.system(), api.models(), api.config(), api.metrics(), api.execution(), api.inferenceSession()])
       set({ health, system, models, config, execution, connection: 'connected', error: null })
       get().applyTelemetry(telemetry)
       get().applySession(session.session)
     } catch (error) { set({ connection: 'disconnected', error: error instanceof Error ? error.message : 'Backend unavailable' }) }
+    finally { refreshPending = false }
+  },
+  poll: async () => {
+    if (pollPending) return
+    pollPending = true
+    try {
+      const streamAvailable = get().stream === 'connected'
+      const [health, execution, session, telemetry] = await Promise.all([
+        api.health(), api.execution(),
+        streamAvailable ? Promise.resolve(null) : api.inferenceSession(),
+        streamAvailable ? Promise.resolve(null) : api.metrics(),
+      ])
+      const wasDisconnected = get().connection !== 'connected'
+      set({ health, execution, connection: 'connected', error: null })
+      if (session) get().applySession(session.session)
+      if (telemetry) get().applyTelemetry(telemetry)
+      if (wasDisconnected) void get().refresh()
+    } catch (error) { set({ connection: 'disconnected', error: error instanceof Error ? error.message : 'Backend unavailable' }) }
+    finally { pollPending = false }
   },
   applyTelemetry: (telemetry) => {
     const previous = get().telemetry
-    if (previous && telemetry.timestamp - previous.timestamp < 0.5) return
+    if (previous && telemetry.timestamp < previous.timestamp) return
     const rss = telemetry.metrics.process_rss?.value
     const managed = telemetry.metrics.managed_cache?.value
-    set({ telemetry, history: rss != null && managed != null ? [...get().history.slice(-119), { time: telemetry.timestamp, rss, managed }] : get().history, execution: get().execution ? { ...get().execution!, events: telemetry.events || get().execution!.events } : get().execution })
+    const history = get().history
+    const append = rss != null && (!history.length || telemetry.timestamp - history[history.length - 1].time >= 1)
+    const execution = get().execution
+    const events = execution && telemetry.events?.length
+      ? [...new Map([...execution.events, ...telemetry.events].map(event => [String(event.id), event])).values()].slice(-256)
+      : execution?.events
+    set({ telemetry, history: append ? [...history.slice(-119), { time: telemetry.timestamp, rss, managed: managed ?? null }] : history,
+      execution: execution ? { ...execution, events: events || [] } : null })
   },
   applySession: (session) => {
     if (!session) return

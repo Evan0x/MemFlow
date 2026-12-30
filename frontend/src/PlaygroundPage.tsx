@@ -66,13 +66,13 @@ export function PlaygroundPage() {
     const available = models?.models.find(item => item.available && item.supported)
     if (available && !models?.models.some(item => item.id === modelId && item.available)) setModelId(available.id)
   }, [models, modelId])
-  useEffect(() => { const timer = window.setInterval(() => setNow(Date.now() / 1000), 250); return () => window.clearInterval(timer) }, [])
+  useEffect(() => { if (health?.status !== 'running' && session?.status !== 'running') return; const timer = window.setInterval(() => setNow(Date.now() / 1000), 1000); return () => window.clearInterval(timer) }, [health?.status, session?.status])
 
   const selected = models?.models.find(item => item.id === modelId)
   const active = health?.status === 'running' || health?.status === 'cancelling' || session?.status === 'running' || session?.status === 'cancelling'
   const locked = active || startPending
   const canStart = connection === 'connected' && Boolean(selected?.available) && Boolean(caps) && Boolean(config) && prompt.trim().length > 0 && !locked
-  const sameSessionMetrics = telemetry?.session_id === session?.session_id ? telemetry?.metrics : undefined
+  const sameSessionMetrics = connection === 'connected' && telemetry?.session_id === session?.session_id ? telemetry?.metrics : undefined
   const metric = (key: string) => { const value = sameSessionMetrics?.[key]; return value?.available ? value.value : null }
   const summary = session?.summary || {}
   const elapsed = session ? active ? Math.max(session.elapsed_seconds, now - session.started_at) : session.elapsed_seconds : null

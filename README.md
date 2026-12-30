@@ -50,6 +50,35 @@ value = manager.retrieve(tensor_id)
 manager.release(tensor_id)
 ```
 
+## MemFlow Console
+
+The optional local console displays live process and managed cache memory,
+execution plans, inference sessions, optimization settings, and recorded
+benchmark artifacts. It uses the existing MemFlow engine through FastAPI and
+works without an external API or paid service. Node.js and npm are needed for
+the frontend; the Python CLI continues to work independently.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[api,gpt2]'
+cd frontend && npm ci && cd ..
+bash scripts/console.sh
+```
+
+Open `http://127.0.0.1:5173`. The launcher binds both services to localhost
+and stops the backend when the frontend process exits. Override ports with
+`MEMFLOW_API_PORT` and `MEMFLOW_FRONTEND_PORT`. To build the production frontend,
+run `cd frontend && npm run build`.
+
+Generation needs a complete local GPT-2 safetensors checkpoint in
+`models/<name>/` or the Hugging Face cache. The console lists missing models as
+unavailable and does not download weights. Place benchmark artifacts in the
+existing `benchmark-results*/` directories to view recorded comparisons.
+
+See [docs/console.md](docs/console.md) for dashboard architecture, telemetry
+semantics, a demonstration walkthrough, and instructions for capturing actual
+screenshots and video. Endpoint details are in [docs/api.md](docs/api.md).
+
 ## Memory algorithms
 
 FIFO evicts the oldest resident tensor; LRU evicts the least recently accessed; LFU evicts the least frequently accessed. `AdaptivePolicy` scores normalized frequency, measured reload cost, execution-order urgency, and tensor size. Pinned tensors are never eviction candidates. Prefetching is optional and bounded by configured depth and cache capacity.

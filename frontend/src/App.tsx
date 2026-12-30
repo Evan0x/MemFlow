@@ -1,9 +1,13 @@
+import { lazy } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import { Layout } from './components/Layout'
-import { Memory, Overview, Settings } from './pages'
-import { ExecutionGraphPage } from './ExecutionGraphPage'
-import { PoliciesPage } from './PoliciesPage'
-import { PlaygroundPage } from './PlaygroundPage'
-import { BenchmarksPage } from './BenchmarksPage'
+
+const Overview = lazy(() => import('./pages').then(module => ({ default: module.Overview })))
+const Memory = lazy(() => import('./pages').then(module => ({ default: module.Memory })))
+const Settings = lazy(() => import('./pages').then(module => ({ default: module.Settings })))
+const ExecutionGraphPage = lazy(() => import('./ExecutionGraphPage').then(module => ({ default: module.ExecutionGraphPage })))
+const PoliciesPage = lazy(() => import('./PoliciesPage').then(module => ({ default: module.PoliciesPage })))
+const PlaygroundPage = lazy(() => import('./PlaygroundPage').then(module => ({ default: module.PlaygroundPage })))
+const BenchmarksPage = lazy(() => import('./BenchmarksPage').then(module => ({ default: module.BenchmarksPage })))
 
 export default function App() { return <Routes><Route element={<Layout/>}><Route path="/" element={<Overview/>}/><Route path="/memory" element={<Memory/>}/><Route path="/execution" element={<ExecutionGraphPage/>}/><Route path="/policies" element={<PoliciesPage/>}/><Route path="/playground" element={<PlaygroundPage/>}/><Route path="/benchmarks" element={<BenchmarksPage/>}/><Route path="/settings" element={<Settings/>}/><Route path="*" element={<Navigate to="/" replace/>}/></Route></Routes> }

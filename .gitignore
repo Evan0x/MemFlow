@@ -8,29 +8,40 @@ venv/
 .DS_Store
 dist/
 build/
+*.log
 
-.venv/
-*.egg-info/
-.DS_Store
-__pycache__/
-*.pyc
+# Local secrets and configuration
 .env
+.env.*
 *.env
 *.pem
 *.secret
 *.key
+
+# Frontend dependencies and generated bundles
 frontend/node_modules/
 frontend/dist/
-frontend/.env
-frontend/.env.*
+frontend/.vite/
 frontend/tsconfig.tsbuildinfo
+
+# Model files and generated tensor storage
 *.safetensors
 *.pt
 *.pth
+*.bin
+*.ckpt
+*.gguf
+*.onnx
 models/
 checkpoints/
 tensor-storage/
+
+# Local benchmark, capture, and session artifacts
 benchmark-results/
 benchmark-results*/
 results/
+captures/
+*.mp4
+*.mov
+*.webm
 *.jsonl

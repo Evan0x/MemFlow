@@ -8,6 +8,7 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Event, RLock
 from typing import Optional
@@ -37,6 +38,7 @@ class _State:
         self.next_event_id = 0
         self.execution_plan = None
         self.schedule_snapshot = None
+        self.timeline_snapshot = []
         self.events = deque(maxlen=512)
         self.subscribers = set()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="memflow-api")
@@ -57,7 +59,18 @@ def create_app():
     except ImportError as exc:
         raise ImportError("API dependencies unavailable; install with: python -m pip install -e '.[api]'") from exc
     state = _State()
-    app = FastAPI(title="MemFlow API", version="0.1.0")
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            with state.lock:
+                if state.stop_event is not None:
+                    state.stop_event.set()
+            await asyncio.to_thread(state.executor.shutdown, wait=True, cancel_futures=True)
+
+    app = FastAPI(title="MemFlow API", version="0.1.0", lifespan=lifespan)
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost", "http://127.0.0.1"],
                        allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
                        allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
@@ -240,9 +253,10 @@ def create_app():
                     "kv_retrieval_seconds": kv.retrieval_seconds if kv else None,
                 }
                 state.execution_plan = adapter.execution_graph.to_dict() if hasattr(adapter, "execution_graph") else None
-                state.schedule_snapshot = {"decisions": [getattr(item, "__dict__", item) for item in getattr(adapter.scheduler, "decisions", [])],
+                state.schedule_snapshot = {"decisions": [getattr(item, "__dict__", item) for item in getattr(adapter.scheduler, "decisions", [])[-256:]],
                                            "metrics": {"missed_deadlines": getattr(adapter.scheduler, "missed_deadlines", 0),
                                                        "io_wait_seconds": getattr(adapter.scheduler, "io_wait_seconds", 0.0)}}
+                state.timeline_snapshot = list(adapter.scheduler.timeline[-256:])
                 state.status = "cancelled" if stop_event.is_set() else "completed"
                 emit(state.status, session_id, elapsed_seconds=elapsed, generated_tokens=generated)
         except Exception as exc:
@@ -330,11 +344,16 @@ def create_app():
     async def execution():
         with state.lock:
             adapter = state.adapter
+            scheduler = getattr(adapter, "scheduler", None)
+            schedule = ({"decisions": [getattr(item, "__dict__", item) for item in scheduler.decisions[-256:]],
+                         "metrics": {"missed_deadlines": scheduler.missed_deadlines,
+                                     "io_wait_seconds": scheduler.io_wait_seconds}}
+                        if scheduler is not None else state.schedule_snapshot)
             return {"timestamp": _now(), "session_id": state.session_id, "status": state.status,
-                    "timeline": list(getattr(getattr(adapter, "scheduler", None), "timeline", [])),
-                    "schedule": state.schedule_snapshot,
+                    "timeline": list(scheduler.timeline[-256:]) if scheduler is not None else state.timeline_snapshot,
+                    "schedule": schedule,
                     "plan": adapter.execution_graph.to_dict() if adapter is not None and hasattr(adapter, "execution_graph") else state.execution_plan,
-                    "events": list(state.events)}
+                    "events": list(state.events)[-256:]}
 
     @app.get("/api/benchmarks")
     async def benchmarks():
@@ -365,7 +384,7 @@ def create_app():
                              "peak_rss_bytes": psutil.Process().memory_info().rss, "kv_history": [], "summary": {},
                              "parameters": request.model_dump(exclude={"prompt", "runtime"}),
                              "runtime": {key: runtime[key] for key in ("budget_bytes", "policy", "prefetch_depth", "kv_cache", "kv_block_size", "kv_budget_bytes", "quantization")}}
-            state.execution_plan = None; state.schedule_snapshot = None
+            state.execution_plan = None; state.schedule_snapshot = None; state.timeline_snapshot = []
             emit("inference_started", session_id)
             state.future = state.executor.submit(run_inference, session_id, request, runtime,
                                                   paths[request.model_id], descriptor["context_length"], stop_event)
@@ -393,13 +412,13 @@ def create_app():
             state.subscribers.add(subscriber)
         try:
             while True:
+                signal.clear()
                 with state.lock:
                     events = list(state.events)[-32:]
                 await websocket.send_json({"telemetry": telemetry().model_dump(), "events": events,
                                            "session": session_snapshot()})
                 try:
                     await asyncio.wait_for(signal.wait(), timeout=max(0.1, float(state.config["telemetry_interval_seconds"])))
-                    signal.clear()
                 except asyncio.TimeoutError:
                     pass
         except (WebSocketDisconnect, asyncio.CancelledError, RuntimeError):

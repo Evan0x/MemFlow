@@ -15,7 +15,7 @@ In another terminal, run the local dashboard:
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
@@ -33,7 +33,9 @@ Endpoints:
 - `POST /api/config` — validate and save settings while no inference worker is active. Unknown settings are rejected. `kv_budget_bytes: null` restores the adapter default.
 - `GET /api/metrics` — timestamped memory, cache, inference, and KV metrics.
 - `GET /api/memory` — memory telemetry alias.
-- `GET /api/execution` — bounded execution events and scheduler timeline.
+- `GET /api/execution` — bounded execution events and scheduler timeline; the
+  latest 256 timeline entries and decisions remain available after a session
+  closes, until the next session starts.
 - `GET /api/benchmarks` — read-only datasets from both local `benchmark-results-after/` and `benchmark-results/` budget directories. Each directory's `results.json` is preferred; `results.csv` is a fallback, never a duplicate. The legacy `results` field still provides the preferred artifact set for older clients. No path input is accepted.
 - `POST /api/inference/start` — starts one background GPT-2 session and
   returns a session ID.
