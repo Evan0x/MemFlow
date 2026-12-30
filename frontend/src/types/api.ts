@@ -6,7 +6,8 @@ export interface ConfigResponse { timestamp: number; config: Record<string, unkn
 export interface ConfigFieldCapability { editable: boolean; description: string; requires_restart: boolean; choices?: Array<string | number>; minimum?: number | null; maximum?: number | null; nullable: boolean; reason?: string | null }
 export interface ConfigCapabilitiesResponse { timestamp: number; fields: Record<string, ConfigFieldCapability> }
 export interface BenchmarkResult { policy: string; model_size: string; budget_bytes: number; batch_size: number; workload: string; prefetch: boolean; prefetch_depth: number; seed: number; warmups: number; repeats: number; latency_seconds?: number; throughput_per_second?: number; managed_peak_bytes?: number; peak_rss_bytes?: number; cache_hit_rate?: number | null; eviction_count?: number; prefetch_wait_seconds?: number; error?: string }
-export interface BenchmarksResponse { timestamp: number; available: boolean; reason?: string | null; source?: string; environment?: Record<string, unknown> | null; results: BenchmarkResult[] }
+export interface BenchmarkDataset { id: string; source: string; format: string; run_date?: string | null; artifact_modified_at?: string | null; environment?: Record<string, unknown> | null; metadata?: Record<string, unknown>; results: Array<Record<string, unknown>> }
+export interface BenchmarksResponse { timestamp: number; available: boolean; reason?: string | null; source?: string; environment?: Record<string, unknown> | null; results: BenchmarkResult[]; datasets?: BenchmarkDataset[] }
 export interface SystemResponse { timestamp: number; system: Record<string, unknown> }
 export interface ModelDescriptor { id: string; label: string; supported: boolean; available: boolean; source: string; device: string; context_length?: number; reason?: string }
 export interface ModelsResponse { timestamp: number; models: ModelDescriptor[] }

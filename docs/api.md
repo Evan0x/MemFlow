@@ -34,7 +34,7 @@ Endpoints:
 - `GET /api/metrics` — timestamped memory, cache, inference, and KV metrics.
 - `GET /api/memory` — memory telemetry alias.
 - `GET /api/execution` — bounded execution events and scheduler timeline.
-- `GET /api/benchmarks` — read-only results from local `benchmark-results-after/budget-*/results.json`, falling back to `benchmark-results/`. Returns an unavailable response when artifacts are absent. No path input is accepted.
+- `GET /api/benchmarks` — read-only datasets from both local `benchmark-results-after/` and `benchmark-results/` budget directories. Each directory's `results.json` is preferred; `results.csv` is a fallback, never a duplicate. The legacy `results` field still provides the preferred artifact set for older clients. No path input is accepted.
 - `POST /api/inference/start` — starts one background GPT-2 session and
   returns a session ID.
 - `POST /api/inference/stop` — requests cooperative cancellation.
@@ -82,3 +82,15 @@ selection are not wired into this API. These are reported as unavailable by
 the capabilities endpoint. Weight settings take effect after a new
 model load; existing inference sessions use a snapshot. The recorded benchmark
 comparison uses the small sequential benchmark model, not GPT-2 generation.
+
+The Benchmarks page reads the API datasets and can import historical
+`results.json` or `results.csv` files in the browser without uploading them.
+Its JSON and CSV exports contain the selected recorded rows and provenance.
+The bundled runner records CPU Linear inference, fixed budgets, FP32 defaults,
+and prefetch coupled to scheduling. CPU/FP32/fixed labels are marked as
+inferences from the runner code because those fields are absent from the
+artifact rows. Run dates are unavailable unless explicitly recorded; artifact
+modification timestamps are displayed separately. MemFlow's recorded latency
+standard deviation is unavailable because the runner times all repeats as one
+aggregate. Dynamic-budget, quantization accuracy, KV growth, and GPT-2 token
+metrics appear only when imported or future datasets contain measurements.

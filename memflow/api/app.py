@@ -1,7 +1,6 @@
 """Local FastAPI API for MemFlow sessions and telemetry."""
 
 import asyncio
-import json
 import os
 import platform
 import tempfile
@@ -16,6 +15,7 @@ from typing import Optional
 import psutil
 
 from .models import available_models
+from .benchmarks import benchmark_payload
 from .schemas import (ConfigCapabilitiesResponse, ConfigFieldCapability, ConfigResponse, ConfigUpdate,
                       InferenceStart, ModelsResponse, SessionResponse, StatusResponse, SystemResponse,
                       TelemetryResponse, Metric)
@@ -338,26 +338,7 @@ def create_app():
 
     @app.get("/api/benchmarks")
     async def benchmarks():
-        root = Path(__file__).resolve().parents[2]
-        source = next((path for path in (root / "benchmark-results-after", root / "benchmark-results")
-                       if path.is_dir()), None)
-        if source is None:
-            return {"timestamp": _now(), "available": False, "reason": "No local benchmark results found", "results": []}
-        results, environment = [], None
-        for path in sorted(source.glob("budget-*/results.json")):
-            try:
-                data = json.loads(path.read_text())
-                if not isinstance(data.get("results"), list):
-                    continue
-                if environment is not None and data.get("environment") != environment:
-                    continue
-                environment = environment or data.get("environment")
-                results.extend(row for row in data["results"] if isinstance(row, dict))
-            except (OSError, ValueError, TypeError):
-                continue
-        return {"timestamp": _now(), "available": bool(results),
-                "reason": None if results else "No readable local benchmark results found",
-                "source": source.name, "environment": environment, "results": results}
+        return benchmark_payload(Path(__file__).resolve().parents[2], _now())
 
     @app.post("/api/inference/start", response_model=StatusResponse)
     async def start(request: InferenceStart):
