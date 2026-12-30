@@ -18,6 +18,12 @@ memory, and Python/PyTorch runtime allocations are not managed by this
 capacity. On Apple Silicon, CPU and MPS use the same physical unified memory;
 see [device_backend.md](device_backend.md) and [unified_engine.md](unified_engine.md).
 
+KV sequence tables reference reusable physical slots through `KVBlockPool`.
+Shared slots use reference counts and copy-on-write for partial tails. The
+pool's physical resident capacity enters shared accounting once, while
+contiguous attention materialization is measured separately. See
+[paged_kv_allocator.md](paged_kv_allocator.md).
+
 ## Release evaluation path
 
 The release benchmark suite extends `memflow/benchmark.py`; it does not create

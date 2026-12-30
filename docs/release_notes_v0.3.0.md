@@ -21,6 +21,9 @@
   forwards, dynamic admission, and static and sequential comparison modes.
   Batch size, token budget, utilization, throughput, and scheduling counters
   are available through the API and Console.
+- Added fixed-capacity physical KV blocks, reusable block slots, per-sequence
+  block tables, reference counting, copy-on-write, and block-level offloading.
+  Pool and contiguous-copy metrics are exposed through structured telemetry.
 
 ## Compatibility and limits
 

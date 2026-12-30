@@ -22,6 +22,11 @@ with its own parameters and CPU random generator. Masked input tokens supplied
 to `InferenceSession` are compacted before prefill so they do not become KV
 history or shift position IDs.
 
+Each row's KV history is resolved through its logical-to-physical block table.
+The adapter still assembles contiguous K/V tensors before PyTorch attention;
+pool residency and temporary assembly are reported separately. See
+[paged_kv_allocator.md](paged_kv_allocator.md).
+
 The adapter's model weights, eviction policy, and memory manager are shared.
 The forward pass is batched, but there is one worker and one model forward at
 a time. The model is not computed in parallel across independent workers.

@@ -63,7 +63,8 @@ class InferenceSession:
         if engine.config.kv_cache:
             self.kv_cache = KVCacheManager(adapter.storage,
                 engine.config.kv_budget_bytes or adapter.memory_manager.budget_bytes,
-                engine.config.kv_block_size, "lru", adapter.memory_manager)
+                engine.config.kv_block_size, "lru", adapter.memory_manager,
+                sequence_id=self.session_id)
 
     @property
     def done(self):
@@ -181,6 +182,9 @@ class InferenceSession:
                     "kv_resident_bytes": kv.resident_bytes if kv else 0,
                     "peak_kv_resident_bytes_sampled": self.peak_kv_resident_bytes,
                     "kv_offloaded_bytes": kv.offloaded_bytes if kv else 0,
+                    "kv_materialization_live_bytes": kv.materialization_live_bytes if kv else 0,
+                    "kv_materialization_peak_bytes": kv.materialization_peak_bytes if kv else 0,
+                    "kv_materialization_seconds": kv.materialization_seconds if kv else 0.0,
                     "shared_weight_bytes": adapter.memory_manager.managed_bytes if adapter else None}
 
     def close(self):

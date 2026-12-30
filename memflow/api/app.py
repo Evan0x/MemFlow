@@ -124,6 +124,7 @@ def create_app(max_queue_capacity=None):
             manager = getattr(adapter, "memory_manager", None)
             batching = state.batching_engine.snapshot() if state.batching_engine else None
             kv_caches = manager.kv_caches if manager else ()
+            pool_stats = manager.kv_pool.snapshot() if manager and manager.kv_pool else None
             mps = DeviceBackend("mps").memory() if mps_available() else None
             accounting = engine.memory_snapshot() if engine else None
             hits = manager.cache_hits if manager else None
@@ -158,8 +159,21 @@ def create_app(max_queue_capacity=None):
                 "time_to_first_token": _metric(state.metrics.get("ttft"), "seconds", "ttft" in state.metrics, "first token not generated" if "ttft" not in state.metrics else None),
                 "throughput": _metric(state.metrics.get("throughput"), "tokens/second", "throughput" in state.metrics, "not available" if "throughput" not in state.metrics else None),
                 "kv_logical": _metric(sum(cache.logical_bytes for cache in kv_caches) if kv_caches else None, "bytes", bool(kv_caches), "KV cache disabled" if not kv_caches else None),
-                "kv_resident": _metric(sum(cache.resident_bytes for cache in kv_caches) if kv_caches else None, "bytes", bool(kv_caches), "KV cache disabled" if not kv_caches else None),
+                "kv_resident": _metric(pool_stats["resident_bytes"] if pool_stats else None, "bytes", bool(pool_stats), "KV cache disabled" if not pool_stats else None),
                 "kv_offloaded": _metric(sum(cache.offloaded_bytes for cache in kv_caches) if kv_caches else None, "bytes", bool(kv_caches), "KV cache disabled" if not kv_caches else None),
+                "kv_pool_resident_bytes": _metric(pool_stats["resident_bytes"] if pool_stats else None, "bytes", bool(pool_stats), "KV pool unavailable" if not pool_stats else None),
+                "kv_pool_peak_bytes": _metric(pool_stats["peak_resident_bytes"] if pool_stats else None, "bytes", bool(pool_stats), "KV pool unavailable" if not pool_stats else None),
+                "kv_block_utilization": _metric(pool_stats["block_utilization"] if pool_stats else None, "ratio", bool(pool_stats and pool_stats["block_utilization"] is not None), "no active KV blocks" if pool_stats else "KV pool unavailable"),
+                "kv_internal_fragmentation": _metric(pool_stats["internal_fragmentation_bytes"] if pool_stats else None, "bytes", bool(pool_stats), "KV pool unavailable" if not pool_stats else None),
+                "kv_free_blocks": _metric(pool_stats["free_blocks"] if pool_stats else None, "blocks", bool(pool_stats), "KV pool unavailable" if not pool_stats else None),
+                "kv_shared_blocks": _metric(pool_stats["shared_blocks"] if pool_stats else None, "blocks", bool(pool_stats), "KV pool unavailable" if not pool_stats else None),
+                "kv_reused_blocks": _metric(pool_stats["reuse_count"] if pool_stats else None, "count", bool(pool_stats), "KV pool unavailable" if not pool_stats else None),
+                "kv_copy_on_write_count": _metric(pool_stats["copy_on_write_count"] if pool_stats else None, "count", bool(pool_stats), "KV pool unavailable" if not pool_stats else None),
+                "kv_allocation_overhead": _metric(pool_stats["allocation_seconds"] if pool_stats else None, "seconds", bool(pool_stats), "KV pool unavailable" if not pool_stats else None),
+                "kv_materialization_live_bytes": _metric(pool_stats["materialization_live_bytes"] if pool_stats else None, "bytes", bool(pool_stats), "KV cache disabled" if not pool_stats else None),
+                "kv_materialization_seconds": _metric(sum(cache.materialization_seconds for cache in kv_caches) if kv_caches else None, "seconds", bool(kv_caches), "KV cache disabled" if not kv_caches else None),
+                "kv_assembly_peak_bytes": _metric(adapter.kv_assembly_peak_bytes if adapter and kv_caches else None, "bytes", bool(adapter and kv_caches), "KV cache disabled" if not kv_caches else None),
+                "kv_assembly_seconds": _metric(adapter.kv_assembly_seconds if adapter and kv_caches else None, "seconds", bool(adapter and kv_caches), "KV cache disabled" if not kv_caches else None),
                 "active_request_sessions": _metric(state.request_manager.list(limit=1)["active_count"], "count"),
                 "batch_query_utilization": _metric(batching["query_utilization"] if batching else None, "ratio", bool(batching and batching["query_utilization"] is not None), "no batch iterations" if batching else "batch engine not loaded"),
                 "batch_context_utilization": _metric(batching["context_utilization"] if batching else None, "ratio", bool(batching and batching["context_utilization"] is not None), "no batch iterations" if batching else "batch engine not loaded"),
@@ -171,6 +185,7 @@ def create_app(max_queue_capacity=None):
             metrics["managed_committed"] = _metric(accounting["committed_bytes"] if accounting else None, "bytes", bool(accounting), "inference not active" if not accounting else None)
             return TelemetryResponse(timestamp=_now(), session_id=state.session_id, metrics=metrics,
                                      registry=registry, events=list(state.events)[-64:],
+                                     kv_pool=pool_stats,
                                      request_sessions=state.request_manager.list(limit=1)["active_sessions"])
 
     def run_inference(session_id, request, config, model_path, context_length, stop_event):

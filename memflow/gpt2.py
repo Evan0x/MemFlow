@@ -59,6 +59,9 @@ class GPT2Adapter:
         self.computation_dtype = computation_dtype
         self._ids: Dict[str, str] = {}
         self._blocks = int(config.n_layer)
+        self.kv_assembly_bytes_total = 0
+        self.kv_assembly_peak_bytes = 0
+        self.kv_assembly_seconds = 0.0
         self._ingest_checkpoint()
         self.execution_graph = self._build_graph()
         if hasattr(self.memory_manager.policy, "set_lifetimes"):
@@ -212,8 +215,11 @@ class GPT2Adapter:
                         qkv = F.linear(norm, p[keys[2]].T, p[keys[3]]).split(self.config.n_embd, dim=-1)
                         q, k, v = [x.view(batch, sequence, self.config.n_head, -1).transpose(1, 2) for x in qkv]
                         if kv_cache is not None and past_length:
+                            assembly_started = time.perf_counter()
                             past_k, past_v = kv_cache.get(i, 0, past_length)
                             k_all, v_all = torch.cat([past_k.to(self.backend.device), k], dim=2), torch.cat([past_v.to(self.backend.device), v], dim=2)
+                            self.backend.synchronize()
+                            self._record_kv_assembly(k_all, v_all, time.perf_counter() - assembly_started)
                         else:
                             k_all, v_all = k, v
                         if kv_cache is not None:
@@ -302,6 +308,7 @@ class GPT2Adapter:
                         qkv = F.linear(norm, p[keys[2]].T, p[keys[3]]).split(self.config.n_embd, dim=-1)
                         q, k, v = [x.view(batch, query_length, self.config.n_head, -1).transpose(1, 2) for x in qkv]
                         if any(past_lengths):
+                            assembly_started = time.perf_counter()
                             max_context = max(past + length for past, length in zip(past_lengths, valid_lengths))
                             all_keys, all_values = [], []
                             for row, cache in enumerate(kv_caches):
@@ -315,6 +322,8 @@ class GPT2Adapter:
                                 all_keys.append(F.pad(row_k, (0, 0, 0, padding)))
                                 all_values.append(F.pad(row_v, (0, 0, 0, padding)))
                             k_all, v_all = torch.cat(all_keys, dim=0), torch.cat(all_values, dim=0)
+                            self.backend.synchronize()
+                            self._record_kv_assembly(k_all, v_all, time.perf_counter() - assembly_started)
                         else:
                             k_all, v_all = k, v
                         for row, cache in enumerate(kv_caches):
@@ -350,6 +359,12 @@ class GPT2Adapter:
 
     def close(self) -> None:
         self._prefetcher.close()
+
+    def _record_kv_assembly(self, key, value, seconds):
+        size = key.numel() * key.element_size() + value.numel() * value.element_size()
+        self.kv_assembly_bytes_total += size
+        self.kv_assembly_peak_bytes = max(self.kv_assembly_peak_bytes, size)
+        self.kv_assembly_seconds += seconds
 
     def export_execution_plan(self, path: str) -> None:
         self.execution_graph.export_json(path)

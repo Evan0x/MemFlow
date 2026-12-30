@@ -64,6 +64,12 @@ class MemoryManager:
         self._lock = RLock()
         self._prefetch_reservations: Dict[str, int] = {}
         self._kv_caches = []
+        self._kv_pool = None
+
+    @property
+    def kv_pool(self):
+        with self._lock:
+            return self._kv_pool
 
     @property
     def kv_caches(self):
@@ -71,22 +77,32 @@ class MemoryManager:
             return tuple(self._kv_caches)
 
     def _kv_resident_bytes(self):
-        return sum(cache.resident_bytes for cache in self._kv_caches)
+        return self._kv_pool.resident_bytes if self._kv_pool is not None else 0
 
     def reclaim_kv_to(self, capacity_bytes: int) -> None:
         """Reclaim resident blocks across sessions under the shared cache lock."""
         with self._lock:
-            caches = [cache for cache in self._kv_caches if cache.resident_bytes]
-            if not caches:
-                return
-            share = max(0, capacity_bytes) // len(caches)
-            for cache in caches:
-                cache.reclaim_to(share)
+            if self._kv_pool is not None:
+                self._kv_pool.reclaim_to(capacity_bytes)
+
+    def ensure_kv_allocation(self, required_bytes: int) -> None:
+        """Make capacity for one fixed KV slot, including in-flight reservations."""
+        with self._lock:
+            if required_bytes > self.budget_bytes:
+                raise MemoryError(f"KV block requires {required_bytes} bytes, larger than cache budget")
+            self._make_room(required_bytes + self.reserved_bytes)
+            if self.current_managed_bytes + self._kv_resident_bytes() + self.reserved_bytes + required_bytes > self.budget_bytes:
+                raise MemoryError("KV block allocation exceeds shared managed cache capacity")
 
     def attach_kv_cache(self, cache) -> None:
         """Coordinate resident KV blocks with weight and transfer capacity."""
         with self._lock:
             if cache not in self._kv_caches:
+                if any(item.sequence_id == cache.sequence_id for item in self._kv_caches):
+                    raise ValueError(f"duplicate KV sequence ID: {cache.sequence_id}")
+                if self._kv_pool is not None and self._kv_pool is not cache.pool:
+                    raise RuntimeError("KV caches must share one physical block pool")
+                self._kv_pool = cache.pool
                 self._kv_caches.append(cache)
             self.reclaim_kv_to(max(0, self.budget_bytes - self.current_managed_bytes - self.reserved_bytes))
 
@@ -94,6 +110,9 @@ class MemoryManager:
         with self._lock:
             if cache in self._kv_caches:
                 self._kv_caches.remove(cache)
+            if not self._kv_caches and self._kv_pool is not None:
+                self._kv_pool.reclaim_to(0)
+                self._kv_pool = None
 
     def is_resident(self, tensor_id: str) -> bool:
         with self._lock:
@@ -251,7 +270,7 @@ class MemoryManager:
 
     def _make_room(self, required: int, exclude: Optional[str] = None) -> None:
         self.reclaim_kv_to(max(0, self.budget_bytes - self.current_managed_bytes - required))
-        while self.current_managed_bytes + required > self.budget_bytes:
+        while self.current_managed_bytes + self._kv_resident_bytes() + required > self.budget_bytes:
             excluded_tensor = None
             if exclude is not None and self._records[exclude].resident:
                 excluded_tensor = self._records[exclude].tensor
@@ -260,7 +279,7 @@ class MemoryManager:
             if excluded_tensor is not None:
                 self._records[exclude].tensor = excluded_tensor
             if candidate is None:
-                raise MemoryError("cache budget cannot be satisfied: all resident tensors are pinned")
+                raise MemoryError("cache budget cannot be satisfied: resident weights or KV blocks are pinned")
             record = self._records[candidate]
             record.tensor = None
             self.current_managed_bytes -= record.metadata.logical_size_bytes

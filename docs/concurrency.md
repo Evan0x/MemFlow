@@ -19,8 +19,9 @@ flowchart LR
     E --> W[Shared weight memory manager]
     S1 --> K1[Private KV cache A]
     S2 --> K2[Private KV cache B]
-    K1 --> W
-    K2 --> W
+    K1 --> Pool[Shared physical KV block pool]
+    K2 --> Pool
+    Pool --> W
 ```
 
 Each `InferenceSession` owns prompt and generated tokens, position, attention
@@ -44,8 +45,10 @@ estimate with the configured capacity and checks the sum of admitted
 estimates against the shared budget. These estimates are conservative and
 do not cap process RSS, model loading, activations, temporary attention
 matrices, tokenizer memory, or PyTorch/MPS runtime allocations. Per-session
-metrics expose logical, resident, and offloaded KV bytes. Shared resident
-weight bytes are labeled separately and must not be added once per session.
+metrics expose logical, referenced-resident, and offloaded KV bytes. The
+physical pool is counted once in managed memory; per-session referenced bytes
+may overlap for shared blocks. Shared resident weight bytes must not be added
+once per session.
 
 Cancellation marks only the selected session. The worker finishes its current
 prefill or decode step, then clears that session's KV blocks, deletes its

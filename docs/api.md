@@ -41,6 +41,10 @@ Endpoints:
 - `GET /api/config/capabilities` — editable fields, choices, limits, reload requirements, and unavailable engine controls.
 - `POST /api/config` — validate and save settings while no inference worker is active. Unknown settings are rejected. `kv_budget_bytes: null` restores the adapter default.
 - `GET /api/metrics` — timestamped memory, cache, inference, and KV metrics.
+- KV telemetry includes a `kv_pool` snapshot with physical block counts,
+  utilization, fragmentation, reuse, copy-on-write, and allocation overhead.
+  Contiguous KV materialization and attention assembly metrics are separate
+  from managed cache capacity. See [paged_kv_allocator.md](paged_kv_allocator.md).
 - `GET /api/memory` — memory telemetry alias.
 - `GET /api/execution` — bounded execution events and scheduler timeline; the
   latest 256 timeline entries and decisions remain available after a session

@@ -119,6 +119,7 @@ class TelemetryResponse(BaseModel):
     registry: List[Dict[str, Any]] = []
     events: List[Dict[str, Any]] = []
     request_sessions: List[Dict[str, Any]] = []
+    kv_pool: Optional[Dict[str, Any]] = None
 
 
 class SessionResponse(BaseModel):

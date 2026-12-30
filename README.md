@@ -143,6 +143,10 @@ Dynamic fixed/adaptive cache budgets are documented in
 best-effort and does not guarantee prevention of operating-system OOM events.
 
 KV-cache management is opt-in and documented in [docs/kv_cache.md](docs/kv_cache.md).
+Fixed-capacity physical blocks, per-sequence block tables, copy-on-write
+sharing, and memory accounting are described in
+[docs/paged_kv_allocator.md](docs/paged_kv_allocator.md). GPT-2 still
+reconstructs contiguous attention history with PyTorch operations.
 Full-context GPT-2 inference remains the default; `--kv-cache` enables the
 incremental block-based cache.
 
