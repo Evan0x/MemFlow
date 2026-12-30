@@ -67,6 +67,43 @@ class InferenceStart(BaseModel):
     runtime: Optional[InferenceRuntime] = None
 
 
+class RequestSubmission(BaseModel):
+    """Request-queue generation input; callers cannot select filesystem paths."""
+    model_config = ConfigDict(extra="forbid")
+    model_id: str = Field(default="gpt2", pattern=r"^(gpt2|local:[A-Za-z0-9._-]+)$")
+    prompt: str = Field(min_length=1, max_length=100_000)
+    max_new_tokens: int = Field(default=20, ge=1, le=4096)
+    temperature: float = Field(default=1.0, gt=0, le=5)
+    top_k: int = Field(default=0, ge=0, le=50257)
+    top_p: float = Field(default=1.0, gt=0, le=1)
+    seed: Optional[int] = Field(default=None, ge=0, le=9223372036854775807)
+    runtime: Optional[InferenceRuntime] = None
+
+
+class RequestResponse(BaseModel):
+    timestamp: float
+    request: Dict[str, Any]
+
+
+class RequestListResponse(BaseModel):
+    timestamp: float
+    capacity: int
+    queued_count: int
+    active_count: int
+    completed_count: int
+    max_concurrent_sessions: int = 1
+    active: Optional[Dict[str, Any]] = None
+    active_sessions: List[Dict[str, Any]] = []
+    queued: List[Dict[str, Any]] = []
+    requests: List[Dict[str, Any]] = []
+
+
+class RequestCancelResponse(BaseModel):
+    timestamp: float
+    request: Dict[str, Any]
+    cancellation_requested: bool
+
+
 class StatusResponse(BaseModel):
     timestamp: float
     session_id: Optional[str] = None
@@ -80,6 +117,7 @@ class TelemetryResponse(BaseModel):
     metrics: Dict[str, Metric]
     registry: List[Dict[str, Any]] = []
     events: List[Dict[str, Any]] = []
+    request_sessions: List[Dict[str, Any]] = []
 
 
 class SessionResponse(BaseModel):

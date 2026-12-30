@@ -34,8 +34,9 @@ class SharedMemoryAccounting:
         with self.manager._lock:
             weights = self.manager.current_managed_bytes
             reserved = sum(self.manager._prefetch_reservations.values())
-            kv_resident = self.kv_cache.resident_bytes if self.kv_cache is not None else 0
-            kv_logical = self.kv_cache.logical_bytes if self.kv_cache is not None else 0
+            caches = self.manager.kv_caches or ((self.kv_cache,) if self.kv_cache is not None else ())
+            kv_resident = sum(cache.resident_bytes for cache in caches)
+            kv_logical = sum(cache.logical_bytes for cache in caches)
             resident = weights + kv_resident
             committed = resident + reserved
             return ManagedMemorySnapshot(

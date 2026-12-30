@@ -1,6 +1,6 @@
 """Public API for MemFlow tensor storage and memory-constrained inference."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from .device import DeviceBackend, DeviceMemory, mps_available
 from .metadata import TensorMetadata
@@ -19,7 +19,9 @@ from .kv_cache import KVBlock, KVCacheManager
 from .quantization import QuantizationManager, QuantizedTensor
 from .config import EngineConfig, PROFILES
 from .engine import MemFlowEngine, EngineEvent
+from .session import InferenceSession
 from .accounting import SharedMemoryAccounting, ManagedMemorySnapshot
+from .request_manager import InferenceRequest, RequestManager, RequestQueue, RequestState
 
 __all__ = [
     "DeviceBackend",
@@ -59,4 +61,5 @@ __all__ = [
     "QuantizedTensor",
     "EngineConfig", "PROFILES", "MemFlowEngine", "EngineEvent",
     "SharedMemoryAccounting", "ManagedMemorySnapshot",
+    "InferenceRequest", "RequestManager", "RequestQueue", "RequestState", "InferenceSession",
 ]

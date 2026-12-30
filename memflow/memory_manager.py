@@ -63,20 +63,37 @@ class MemoryManager:
         self.bytes_evicted = 0
         self._lock = RLock()
         self._prefetch_reservations: Dict[str, int] = {}
-        self._kv_cache = None
+        self._kv_caches = []
+
+    @property
+    def kv_caches(self):
+        with self._lock:
+            return tuple(self._kv_caches)
+
+    def _kv_resident_bytes(self):
+        return sum(cache.resident_bytes for cache in self._kv_caches)
+
+    def reclaim_kv_to(self, capacity_bytes: int) -> None:
+        """Reclaim resident blocks across sessions under the shared cache lock."""
+        with self._lock:
+            caches = [cache for cache in self._kv_caches if cache.resident_bytes]
+            if not caches:
+                return
+            share = max(0, capacity_bytes) // len(caches)
+            for cache in caches:
+                cache.reclaim_to(share)
 
     def attach_kv_cache(self, cache) -> None:
         """Coordinate resident KV blocks with weight and transfer capacity."""
         with self._lock:
-            if self._kv_cache is not None and self._kv_cache is not cache:
-                raise RuntimeError("a memory manager supports one active KV cache")
-            self._kv_cache = cache
-            cache.reclaim_to(max(0, self.budget_bytes - self.current_managed_bytes - self.reserved_bytes))
+            if cache not in self._kv_caches:
+                self._kv_caches.append(cache)
+            self.reclaim_kv_to(max(0, self.budget_bytes - self.current_managed_bytes - self.reserved_bytes))
 
     def detach_kv_cache(self, cache) -> None:
         with self._lock:
-            if self._kv_cache is cache:
-                self._kv_cache = None
+            if cache in self._kv_caches:
+                self._kv_caches.remove(cache)
 
     def is_resident(self, tensor_id: str) -> bool:
         with self._lock:
@@ -88,7 +105,7 @@ class MemoryManager:
             if record.resident or tensor_id in self._prefetch_reservations:
                 return False
             size = record.metadata.logical_size_bytes
-            kv_bytes = self._kv_cache.resident_bytes if self._kv_cache is not None else 0
+            kv_bytes = self._kv_resident_bytes()
             if size > self.budget_bytes or self.current_managed_bytes + kv_bytes + sum(self._prefetch_reservations.values()) + size > self.budget_bytes:
                 return False
             self._prefetch_reservations[tensor_id] = size
@@ -133,7 +150,7 @@ class MemoryManager:
             except MemoryError:
                 self.budget_bytes = previous
                 return False
-            kv_bytes = self._kv_cache.resident_bytes if self._kv_cache is not None else 0
+            kv_bytes = self._kv_resident_bytes()
             return self.current_managed_bytes + kv_bytes + self.reserved_bytes <= self.budget_bytes
 
     @property
@@ -233,8 +250,7 @@ class MemoryManager:
         return process_memory()
 
     def _make_room(self, required: int, exclude: Optional[str] = None) -> None:
-        if self._kv_cache is not None:
-            self._kv_cache.reclaim_to(max(0, self.budget_bytes - self.current_managed_bytes - required))
+        self.reclaim_kv_to(max(0, self.budget_bytes - self.current_managed_bytes - required))
         while self.current_managed_bytes + required > self.budget_bytes:
             excluded_tensor = None
             if exclude is not None and self._records[exclude].resident:

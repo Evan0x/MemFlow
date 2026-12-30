@@ -49,7 +49,56 @@ Endpoints:
 - `POST /api/inference/start` — starts one background GPT-2 session and
   returns a session ID.
 - `POST /api/inference/stop` — requests cooperative cancellation.
+- `POST /api/requests` — enqueue a generation request for FIFO execution and
+  return its request ID and initial lifecycle record (HTTP 202).
+- `GET /api/requests` — request queue counts, active sessions, pending FIFO
+  order, and a bounded history of request states and metrics.
+- `GET /api/requests/{request_id}` — retrieve one request lifecycle record.
+- `POST /api/requests/{request_id}/cancel` — cancel a queued request
+  immediately or signal cooperative cancellation to that active session.
 - `WS /ws/metrics` — periodically streams telemetry and recent bounded events.
+
+`POST /api/requests` uses the same model ID, prompt, generation parameters,
+and optional runtime configuration as `/api/inference/start`. The server
+tokenizes through the selected locally available checkpoint before admission;
+the request record retains the actual input token IDs. Queue capacity limits
+waiting requests (active sessions are separate), is configurable through
+`MEMFLOW_MAX_QUEUE_CAPACITY`, and defaults to 16. A full queue returns HTTP
+429. Missing checkpoints and requests over the model context return HTTP 404
+and 422 respectively. Requests whose projected KV history (when enabled) or
+conservative one-layer activation workspace exceed the configured capacity
+are rejected before enqueueing. Active estimates are also checked against the
+shared budget before admitting another compatible session. This estimate does not model total process
+RSS and does not guarantee that the operating system will avoid memory
+pressure.
+
+Request states are `Queued`, `Admitted`, `Prefilling`, `Decoding`,
+`Completed`, `Cancelled`, and `Failed`. State transitions and output updates
+are included in `/ws/metrics` as `request_*` events with `request_id` and a
+request snapshot. Per-request timing fields are queue waiting, execution,
+time to first token, and end-to-end duration. Execution starts at the
+`Prefilling` transition; waiting includes first-use model setup. Time to
+first token uses the prefill start boundary, while end-to-end latency starts
+when request submission begins and includes tokenization, queueing, and model
+setup. The request list omits generated text to keep polling responses bounded; the individual
+status endpoint includes it. The request history is bounded to the most
+recent 512 records. Cancellation is cooperative: active resources
+are released after the current prefill or decode step returns; a queued request is
+removed without model initialization.
+
+`GET /api/requests` returns `active_sessions` and `max_concurrent_sessions`.
+`session_metrics` reports token position, throughput after the first token,
+per-session KV logical/resident/offloaded bytes, and shared weight-cache bytes.
+Shared weight bytes must not be summed across sessions. `/api/metrics` and
+`/ws/metrics` expose active `request_sessions` and an active-session count.
+`request_session_updated` events carry observed metrics after each step.
+Set `MEMFLOW_MAX_CONCURRENT_SESSIONS` before startup (default: 2).
+
+The existing `/api/inference/start` and `/api/inference/stop` endpoints remain
+supported and retain their single-session response contract. The queue
+interleaves compatible sessions on one worker. Whole forward passes are
+serialized, and legacy inference is rejected while queue work is pending. This is not a
+multi-process or multi-worker serving system. See [concurrency.md](concurrency.md).
 
 The inference start request accepts `model_id`, `prompt`, `max_new_tokens`,
 `temperature`, `top_k`, `top_p`, optional `seed`, and optional per-session
@@ -69,6 +118,15 @@ checkpoints appear as unavailable in `GET /api/models`; the API does not
 download them. Generated model storage uses a temporary disk directory per
 session and is cleaned up afterward.
 
+Example queue submission and status lookup:
+
+```bash
+curl -sS http://127.0.0.1:8000/api/requests \
+  -H 'Content-Type: application/json' \
+  -d '{"model_id":"gpt2","prompt":"MemFlow is","max_new_tokens":8}'
+curl -sS http://127.0.0.1:8000/api/requests/REQUEST_ID
+```
+
 WebSocket frames include the latest session snapshot. `token_generated`
 events contain the actual token ID and decoded text delta, while the snapshot
 contains the authoritative accumulated text for reconnection. Storage reads,
@@ -80,8 +138,10 @@ guaranteed process maximum.
 
 Metric values include a unit, timestamp context, availability flag, and an
 optional reason when unsupported or inactive. Inference is executed in a
-dedicated worker, never in the async event loop. A single active session is
-allowed; stop requests are cooperative and always close the adapter's workers.
+dedicated worker, never in the async event loop. The legacy endpoint allows
+one active session; the request API adds bounded FIFO waiting and cooperative
+session interleaving. Stop requests are cooperative and close
+the adapter's workers.
 The sampling interval is configurable through `POST /api/config` using
 `telemetry_interval_seconds`.
 

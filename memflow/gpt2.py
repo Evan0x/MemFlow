@@ -22,6 +22,9 @@ from .quantization import QuantizationManager
 from .device import DeviceBackend
 
 
+_DEFAULT_KV = object()
+
+
 @dataclass(frozen=True)
 class GenerationMetrics:
     time_to_first_token: float
@@ -165,16 +168,18 @@ class GPT2Adapter:
         for key in keys:
             self.memory_manager.release(self._ids[key])
 
-    def forward(self, input_ids: torch.Tensor, attention_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(self, input_ids: torch.Tensor, attention_mask: Optional[torch.Tensor] = None,
+                *, kv_cache=_DEFAULT_KV) -> torch.Tensor:
         """Run GPT-2 inference; KV reuse is opt-in and otherwise full-context."""
         input_ids = self.backend.materialize(input_ids)
         if attention_mask is not None:
             attention_mask = self.backend.materialize(attention_mask)
-        return self.backend.run("GPT-2 forward", self._forward, input_ids, attention_mask)
+        cache = self.kv_cache if kv_cache is _DEFAULT_KV else kv_cache
+        return self.backend.run("GPT-2 forward", self._forward, input_ids, attention_mask, cache)
 
-    def _forward(self, input_ids: torch.Tensor, attention_mask: Optional[torch.Tensor]) -> torch.Tensor:
+    def _forward(self, input_ids: torch.Tensor, attention_mask: Optional[torch.Tensor], kv_cache) -> torch.Tensor:
         batch, sequence = input_ids.shape
-        past_length = self.kv_cache.sequence_length if self.kv_cache is not None else 0
+        past_length = kv_cache.sequence_length if kv_cache is not None else 0
         positions = torch.arange(past_length, past_length + sequence, device=input_ids.device).unsqueeze(0).expand(batch, -1)
         with torch.inference_mode():
             hidden = F.embedding(input_ids, self._tensor("transformer.wte.weight"))
@@ -206,13 +211,13 @@ class GPT2Adapter:
                         norm = F.layer_norm(hidden, (self.config.n_embd,), p[keys[0]], p[keys[1]], self.config.layer_norm_epsilon)
                         qkv = F.linear(norm, p[keys[2]].T, p[keys[3]]).split(self.config.n_embd, dim=-1)
                         q, k, v = [x.view(batch, sequence, self.config.n_head, -1).transpose(1, 2) for x in qkv]
-                        if self.kv_cache is not None and past_length:
-                            past_k, past_v = self.kv_cache.get(i, 0, past_length)
+                        if kv_cache is not None and past_length:
+                            past_k, past_v = kv_cache.get(i, 0, past_length)
                             k_all, v_all = torch.cat([past_k.to(self.backend.device), k], dim=2), torch.cat([past_v.to(self.backend.device), v], dim=2)
                         else:
                             k_all, v_all = k, v
-                        if self.kv_cache is not None:
-                            self.kv_cache.append(i, k, v)
+                        if kv_cache is not None:
+                            kv_cache.append(i, k, v)
                         total_length = k_all.shape[2]
                         scores = (q @ k_all.transpose(-2, -1)) / (q.size(-1) ** 0.5)
                         key_positions = torch.arange(total_length, device=input_ids.device)
@@ -250,6 +255,25 @@ class GPT2Adapter:
     def export_schedule(self, path: str) -> None:
         self.scheduler.export_json(path)
 
+    def sample_next(self, logits: torch.Tensor, temperature: float = 1.0,
+                    top_k: int = 0, top_p: float = 1.0, generator=None,
+                    sample: bool = False) -> torch.Tensor:
+        """Sample one token using the same filtering as legacy generation."""
+        next_logits = logits[:, -1, :]
+        if not sample:
+            return next_logits.argmax(dim=-1, keepdim=True)
+        next_logits = next_logits.float().cpu() / temperature
+        if top_k:
+            threshold = torch.topk(next_logits, min(top_k, next_logits.shape[-1]), dim=-1).values[:, -1:]
+            next_logits = next_logits.masked_fill(next_logits < threshold, float("-inf"))
+        if top_p < 1.0:
+            sorted_logits, sorted_indices = torch.sort(next_logits, descending=True, dim=-1)
+            sorted_probs = torch.softmax(sorted_logits, dim=-1)
+            remove = sorted_probs.cumsum(dim=-1) - sorted_probs > top_p
+            sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+            next_logits = torch.full_like(next_logits, float("-inf")).scatter_(1, sorted_indices, sorted_logits)
+        return torch.multinomial(torch.softmax(next_logits, dim=-1), 1, generator=generator).to(self.backend.device)
+
     def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 20,
                  attention_mask: Optional[torch.Tensor] = None, stop_event=None,
                  temperature: float = 1.0, top_k: int = 0, top_p: float = 1.0,
@@ -274,21 +298,7 @@ class GPT2Adapter:
             if self.kv_cache is not None:
                 current_mask = torch.ones(result.shape[0], result.shape[1], dtype=torch.long, device=result.device)
             logits = self.forward(current, current_mask)
-            next_logits = logits[:, -1, :]
-            if sample:
-                next_logits = next_logits.float().cpu() / temperature
-                if top_k:
-                    threshold = torch.topk(next_logits, min(top_k, next_logits.shape[-1]), dim=-1).values[:, -1:]
-                    next_logits = next_logits.masked_fill(next_logits < threshold, float("-inf"))
-                if top_p < 1.0:
-                    sorted_logits, sorted_indices = torch.sort(next_logits, descending=True, dim=-1)
-                    sorted_probs = torch.softmax(sorted_logits, dim=-1)
-                    remove = sorted_probs.cumsum(dim=-1) - sorted_probs > top_p
-                    sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
-                    next_logits = torch.full_like(next_logits, float("-inf")).scatter_(1, sorted_indices, sorted_logits)
-                next_token = torch.multinomial(torch.softmax(next_logits, dim=-1), 1, generator=generator).to(self.backend.device)
-            else:
-                next_token = next_logits.argmax(dim=-1, keepdim=True)
+            next_token = self.sample_next(logits, temperature, top_k, top_p, generator, sample)
             result = torch.cat([result, next_token], dim=1)
             self.backend.synchronize()
             generated += 1

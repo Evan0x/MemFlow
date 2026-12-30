@@ -72,6 +72,27 @@ with MemFlowEngine(EngineConfig.for_profile("balanced")) as engine:
 
 See [docs/unified_engine.md](docs/unified_engine.md) for profiles, lifecycle, feature controls, and accounting.
 
+## Inference request queue (v0.3.0 foundation)
+
+The optional API now accepts bounded FIFO requests at `POST /api/requests`,
+reports request lifecycle and timing at `GET /api/requests` and
+`GET /api/requests/{request_id}`, and supports cooperative cancellation at
+`POST /api/requests/{request_id}/cancel`. The console Overview includes the
+live queue and per-request timing metrics. Set `MEMFLOW_MAX_QUEUE_CAPACITY`
+before starting the API (default: 16 waiting requests) and
+`MEMFLOW_MAX_CONCURRENT_SESSIONS` (default: 2). Compatible requests share one
+loaded model and take turns at prefill and decoding. Forward passes are
+serialized; this is process-local cooperative serving. Admission estimates
+context and a request workspace or projected KV footprint against configured
+capacity.
+These estimates are conservative planning signals and do not cap total RSS,
+activations, tokenizer allocations, or runtime overhead.
+
+See [docs/api.md](docs/api.md) for request schemas, event names, and limits,
+[docs/concurrency.md](docs/concurrency.md) for session scheduling,
+and [docs/release_notes_v0.3.0.md](docs/release_notes_v0.3.0.md) for this
+release's changes.
+
 ## MemFlow Console
 
 The optional local console displays live process and managed cache memory,

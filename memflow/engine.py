@@ -1,4 +1,4 @@
-"""Unified, single-session orchestration of the existing GPT-2 components."""
+"""Unified orchestration of the existing GPT-2 components."""
 
 import tempfile
 import time
@@ -18,6 +18,7 @@ from .device import mps_available
 from .gpt2 import GPT2Adapter
 from .memory_budget import DynamicBudgetController
 from .storage import TensorStorage
+from .session import InferenceSession
 
 
 @dataclass(frozen=True)
@@ -32,7 +33,7 @@ class EngineEvent:
 
 
 class MemFlowEngine:
-    """Own one model and one generation at a time; adapter remains the executor."""
+    """Own one model and shared weights; session forward passes are cooperative."""
 
     def __init__(self, config: Optional[EngineConfig] = None, on_event: Optional[Callable] = None,
                  stop_event: Optional[Event] = None):
@@ -40,6 +41,8 @@ class MemFlowEngine:
         self.on_event = on_event
         self.session_id = uuid.uuid4().hex
         self._lock = RLock()
+        self._execution_lock = RLock()
+        self._sessions = {}
         self._stop = stop_event if stop_event is not None else Event()
         self._external_stop = stop_event is not None
         self._events = deque(maxlen=512)
@@ -148,7 +151,7 @@ class MemFlowEngine:
                      seed: Optional[int] = None, on_token: Optional[Callable] = None):
         self._validate_context(input_ids, max_new_tokens)
         with self._lock:
-            if self._state != "ready":
+            if self._state != "ready" or self._sessions:
                 raise RuntimeError("engine must be ready before generation")
             self._state = "running"
             self._started_at = time.perf_counter()
@@ -173,9 +176,10 @@ class MemFlowEngine:
                 on_token(token_id, count, elapsed, first)
 
         try:
-            output, metrics = adapter.generate(input_ids, max_new_tokens, attention_mask=attention_mask,
-                                               stop_event=self._stop, temperature=temperature,
-                                               top_k=top_k, top_p=top_p, seed=seed, on_token=token_callback)
+            with self._execution_lock:
+                output, metrics = adapter.generate(input_ids, max_new_tokens, attention_mask=attention_mask,
+                                                   stop_event=self._stop, temperature=temperature,
+                                                   top_k=top_k, top_p=top_p, seed=seed, on_token=token_callback)
             self._last_metrics = metrics
             with self._lock:
                 self._state = "cancelled" if self._stop.is_set() else "ready"
@@ -199,8 +203,34 @@ class MemFlowEngine:
         if input_ids.shape[1] + max_new_tokens > context:
             raise ValueError(f"prompt plus requested tokens exceed GPT-2 context length ({context})")
 
+    def create_session(self, input_ids, max_new_tokens: int = 20, **kwargs) -> InferenceSession:
+        """Register an isolated incremental session over the loaded model."""
+        with self._lock:
+            if self._state != "ready":
+                raise RuntimeError("engine must be ready before creating a session")
+            if kwargs.get("session_id") in self._sessions:
+                raise ValueError("duplicate session ID")
+            session = InferenceSession(self, input_ids, max_new_tokens, **kwargs)
+            self._sessions[session.session_id] = session
+        self._emit("session_created", request_id=session.session_id)
+        return session
+
+    def _remove_session(self, session_id):
+        with self._lock:
+            self._sessions.pop(session_id, None)
+        self._emit("session_closed", request_id=session_id)
+
+    def sessions(self):
+        with self._lock:
+            sessions = list(self._sessions.values())
+        return [session.snapshot() for session in sessions]
+
     def stop(self):
         self._stop.set()
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            session.stop_event.set()
         self._emit("stop_requested")
 
     def configuration(self):
@@ -209,6 +239,7 @@ class MemFlowEngine:
     def execution_state(self):
         adapter = self._adapter
         return {"state": self.state, "session_id": self.session_id,
+                "sessions": self.sessions(),
                 "plan": adapter.execution_graph.to_dict() if adapter else None,
                 "schedule": {"decisions": [asdict(item) for item in adapter.scheduler.decisions[-256:]],
                              "timeline": list(adapter.scheduler.timeline[-256:])} if adapter else None}
@@ -225,7 +256,9 @@ class MemFlowEngine:
         hits, misses = manager.cache_hits, manager.cache_misses
         device = adapter.backend.memory()
         scheduler = adapter.scheduler
+        last_metrics = self._last_metrics if not self._sessions else None
         return {"state": self.state, "session_id": self.session_id,
+                "sessions": self.sessions(),
                 "process_rss_bytes": psutil.Process().memory_info().rss,
                 "memory": self.memory_snapshot(),
                 "performance": {"cache_hits": hits, "cache_misses": misses,
@@ -241,12 +274,17 @@ class MemFlowEngine:
                                 "quantization_temporary_bytes": adapter.quantization.temporary_dequantization_bytes,
                                 "quantization_peak_temporary_bytes": adapter.quantization.peak_temporary_dequantization_bytes,
                                 "budget_history": list(self._controller.history[-256:]) if self._controller else [],
-                                "time_to_first_token_seconds": self._last_metrics.time_to_first_token if self._last_metrics else None,
-                                "tokens_per_second": self._last_metrics.tokens_per_second if self._last_metrics else None,
+                                "time_to_first_token_seconds": last_metrics.time_to_first_token if last_metrics else None,
+                                "tokens_per_second": last_metrics.tokens_per_second if last_metrics else None,
                                 "mps_allocated_bytes": device.allocated_bytes,
                                 "mps_driver_allocated_bytes": device.driver_allocated_bytes}}
 
     def close(self):
+        with self._lock:
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            session.stop_event.set()
+            session.close()
         with self._lock:
             if self._state in {"loading", "running"}:
                 raise RuntimeError("wait for model loading or generation to finish before closing the engine")

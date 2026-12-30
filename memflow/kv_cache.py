@@ -145,4 +145,10 @@ class KVCacheManager:
                           self.memory_manager.budget_bytes - self.memory_manager.managed_bytes - self.memory_manager.reserved_bytes))
 
     def _fit_ram_budget(self) -> None:
-        self.reclaim_to(self._available_ram())
+        if self.memory_manager is not None:
+            self.reclaim_to(self.ram_budget_bytes)
+            self.memory_manager.reclaim_kv_to(
+                max(0, self.memory_manager.budget_bytes - self.memory_manager.managed_bytes
+                    - self.memory_manager.reserved_bytes))
+        else:
+            self.reclaim_to(self._available_ram())

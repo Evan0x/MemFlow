@@ -1,6 +1,6 @@
 # MemFlow architecture
 
-MemFlow keeps its execution components separate and adds a single-session
+MemFlow keeps its execution components separate and adds a shared-model
 `MemFlowEngine` orchestration layer for GPT-2. The engine validates a profile,
 owns model and worker lifetimes, and exposes shared accounting and structured
 metrics to the CLI and FastAPI. The underlying components remain reusable:
@@ -33,3 +33,43 @@ allocator counters. CSV/JSON and charts are written to a local ignored
 Benchmarks page. Logical TensorStorage byte counters are never labeled as
 physical disk traffic. See [technical_report.md](technical_report.md) for the
 current measurements and their limitations.
+
+## Request queue lifecycle
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as FastAPI
+    participant Queue as Bounded FIFO RequestQueue
+    participant Manager as RequestManager
+    participant Engine as MemFlowEngine
+    Client->>API: POST /api/requests
+    API->>API: Resolve local model, tokenize, estimate request memory
+    API->>Queue: Enqueue or reject (capacity/admission)
+    API-->>Client: 202 + request ID
+    Queue->>Manager: FIFO dequeue
+    Manager->>Engine: Reuse model and create isolated session
+    loop Round robin across admitted sessions
+        Manager->>Engine: Prefill or decode one session step
+        Engine-->>Manager: Token, metrics, or cancellation
+    end
+    Manager-->>Client: WebSocket lifecycle and request events
+```
+
+`RequestManager` owns admission, state transitions, timing, and cancellation.
+It delegates execution to the existing `MemFlowEngine`, which continues to
+own the GPT-2 adapter, memory manager, scheduler, prefetcher, quantization,
+and device selection. Each active session owns its KV cache, token position,
+and sampler. Queue capacity counts waiting requests; the active limit is
+configured separately. The shared engine serializes forward passes.
+
+Admission checks model context plus an estimated request footprint: projected
+KV history when KV caching is enabled, otherwise a conservative one-layer
+activation workspace estimate. The check compares this estimate with the
+request's configured capacity, but it is not total-process memory accounting
+and cannot guarantee against host memory pressure. Active cancellation uses
+the session's stop event; queued cancellation removes the
+request before model initialization. The manager retains a bounded request
+history for API and console observability.
+
+See [concurrency.md](concurrency.md) for memory coordination and limits.

@@ -9,19 +9,21 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 from typing import Optional
 
 import psutil
 from ..device import DeviceBackend, mps_available
 from ..config import EngineConfig, PROFILES
 from ..engine import MemFlowEngine
+from ..request_manager import InferenceRequest, RequestManager
 
 from .models import available_models
 from .benchmarks import benchmark_payload
 from .schemas import (ConfigCapabilitiesResponse, ConfigFieldCapability, ConfigResponse, ConfigUpdate,
                       InferenceStart, ModelsResponse, SessionResponse, StatusResponse, SystemResponse,
                       TelemetryResponse, Metric)
+from .schemas import RequestCancelResponse, RequestListResponse, RequestResponse, RequestSubmission
 
 
 class _State:
@@ -44,6 +46,10 @@ class _State:
         self.events = deque(maxlen=512)
         self.subscribers = set()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="memflow-api")
+        self.execution_lock = Lock()
+        self.request_manager = None
+        self.request_engine = None
+        self.request_engine_identity = None
 
 
 def _now():
@@ -54,7 +60,7 @@ def _metric(value, unit, available=True, reason=None):
     return Metric(value=value, unit=unit, available=available, reason=reason)
 
 
-def create_app():
+def create_app(max_queue_capacity=None):
     try:
         from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
         from fastapi.middleware.cors import CORSMiddleware
@@ -72,9 +78,13 @@ def create_app():
                     state.stop_event.set()
                 if state.engine is not None:
                     state.engine.stop()
+            if state.request_manager is not None:
+                await asyncio.to_thread(state.request_manager.close, True)
             await asyncio.to_thread(state.executor.shutdown, wait=True, cancel_futures=True)
+            if state.request_engine is not None:
+                await asyncio.to_thread(state.request_engine.close)
 
-    app = FastAPI(title="MemFlow API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="MemFlow API", version="0.3.0", lifespan=lifespan)
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost", "http://127.0.0.1"],
                        allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
                        allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
@@ -84,8 +94,9 @@ def create_app():
             state.next_event_id += 1
             state.events.append({"id": state.next_event_id, "timestamp": _now(), "event": event,
                                  "session_id": session_id or state.session_id, **details})
-            if event in {"token_generated", "model_loading", "inference_loaded", "completed",
-                         "cancelled", "error", "inference_started", "inference_stop_requested"} or event.startswith("engine_"):
+            if (event.startswith("request_") or event.startswith("engine_") or
+                    event in {"token_generated", "model_loading", "inference_loaded", "completed",
+                              "cancelled", "error", "inference_started", "inference_stop_requested"}):
                 for loop, signal in tuple(state.subscribers):
                     try:
                         loop.call_soon_threadsafe(signal.set)
@@ -109,7 +120,7 @@ def create_app():
             engine = state.engine
             rss = psutil.Process().memory_info().rss
             manager = getattr(adapter, "memory_manager", None)
-            kv = getattr(adapter, "kv_cache", None)
+            kv_caches = manager.kv_caches if manager else ()
             mps = DeviceBackend("mps").memory() if mps_available() else None
             accounting = engine.memory_snapshot() if engine else None
             hits = manager.cache_hits if manager else None
@@ -143,12 +154,15 @@ def create_app():
                 "inference_latency": _metric(state.metrics.get("latency"), "seconds", "latency" in state.metrics, "not available" if "latency" not in state.metrics else None),
                 "time_to_first_token": _metric(state.metrics.get("ttft"), "seconds", "ttft" in state.metrics, "first token not generated" if "ttft" not in state.metrics else None),
                 "throughput": _metric(state.metrics.get("throughput"), "tokens/second", "throughput" in state.metrics, "not available" if "throughput" not in state.metrics else None),
-                "kv_logical": _metric(kv.logical_bytes if kv else None, "bytes", bool(kv), "KV cache disabled" if not kv else None),
-                "kv_resident": _metric(kv.resident_bytes if kv else None, "bytes", bool(kv), "KV cache disabled" if not kv else None),
-                "kv_offloaded": _metric(kv.offloaded_bytes if kv else None, "bytes", bool(kv), "KV cache disabled" if not kv else None),
+                "kv_logical": _metric(sum(cache.logical_bytes for cache in kv_caches) if kv_caches else None, "bytes", bool(kv_caches), "KV cache disabled" if not kv_caches else None),
+                "kv_resident": _metric(sum(cache.resident_bytes for cache in kv_caches) if kv_caches else None, "bytes", bool(kv_caches), "KV cache disabled" if not kv_caches else None),
+                "kv_offloaded": _metric(sum(cache.offloaded_bytes for cache in kv_caches) if kv_caches else None, "bytes", bool(kv_caches), "KV cache disabled" if not kv_caches else None),
+                "active_request_sessions": _metric(state.request_manager.list(limit=1)["active_count"], "count"),
             }
             metrics["managed_committed"] = _metric(accounting["committed_bytes"] if accounting else None, "bytes", bool(accounting), "inference not active" if not accounting else None)
-            return TelemetryResponse(timestamp=_now(), session_id=state.session_id, metrics=metrics, registry=registry, events=list(state.events)[-64:])
+            return TelemetryResponse(timestamp=_now(), session_id=state.session_id, metrics=metrics,
+                                     registry=registry, events=list(state.events)[-64:],
+                                     request_sessions=state.request_manager.list(limit=1)["active_sessions"])
 
     def run_inference(session_id, request, config, model_path, context_length, stop_event):
         adapter = None
@@ -310,8 +324,156 @@ def create_app():
                     state.adapter = None
                     state.engine = None
 
+    def create_queued_session(request, manager):
+        """Reuse the loaded model for compatible cooperative request sessions."""
+        from transformers import AutoTokenizer
+        import torch
+
+        _, paths = available_models()
+        model_path = paths.get(request.model_id)
+        if model_path is None:
+            raise ValueError("local GPT-2 checkpoint became unavailable before execution")
+        parameters = request.generation_parameters
+        runtime = parameters["runtime"]
+        identity = (request.model_id, tuple(sorted(runtime.items())))
+        with state.execution_lock:
+            with state.lock:
+                legacy_future = state.future
+            if legacy_future is not None and not legacy_future.done():
+                legacy_future.result()
+            with state.lock:
+                old_engine = state.request_engine
+                old_identity = state.request_engine_identity
+            if old_engine is not None and old_identity != identity:
+                old_engine.close()
+                with state.lock:
+                    state.request_engine = None
+                    state.request_engine_identity = None
+                    if state.engine is old_engine:
+                        state.engine = None
+                        state.adapter = None
+            with state.lock:
+                engine = state.request_engine
+            if engine is None:
+                tokenizer = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
+                engine = MemFlowEngine(EngineConfig.from_mapping(runtime),
+                    on_event=lambda item: emit(f"engine_{item['event']}",
+                        item.get("details", {}).get("request_id"),
+                        engine_timestamp=item["timestamp"], **item["details"]))
+                try:
+                    engine.initialize(str(model_path), tokenizer=tokenizer, local_files_only=True)
+                except Exception:
+                    engine.close()
+                    raise
+                with state.lock:
+                    state.request_engine = engine
+                    state.request_engine_identity = identity
+                    state.engine = engine
+                    state.adapter = engine.adapter
+                    state.metrics = {}
+                    state.session = None
+            tokenizer = engine._tokenizer
+            generated_ids = []
+            previous_text = ""
+
+            def on_token(token_id, count, _elapsed, _first):
+                nonlocal previous_text
+                generated_ids.append(token_id)
+                decoded = tokenizer.decode(generated_ids, skip_special_tokens=True,
+                                           clean_up_tokenization_spaces=False)
+                delta = decoded[len(previous_text):] if decoded.startswith(previous_text) else None
+                previous_text = decoded
+                if count == 1:
+                    manager.first_token(request.request_id, at=session.first_token_at)
+                manager.update_output(request.request_id, text=decoded, generated_tokens=count)
+                emit("request_token", request.request_id, request_id=request.request_id,
+                     token_index=count, token_id=token_id, text_delta=delta,
+                     replace_text=decoded if delta is None else None)
+
+            session = engine.create_session(
+                torch.tensor([request.input_tokens], dtype=torch.long),
+                parameters["max_new_tokens"], temperature=parameters["temperature"],
+                top_k=parameters["top_k"], top_p=parameters["top_p"],
+                seed=parameters["seed"], session_id=request.request_id,
+                stop_event=request.cancel_event, on_token=on_token)
+            with state.lock:
+                state.session_id = request.request_id
+                state.status = "running"
+            return session
+
+    def request_event(event, snapshot, details):
+        compact = dict(snapshot)
+        compact.pop("generated_text", None)
+        if event == "session_released" and not state.request_manager.has_requests:
+            with state.lock:
+                if state.future is None or state.future.done():
+                    state.status = "idle"
+        emit(f"request_{event}", snapshot["request_id"], request_id=snapshot["request_id"],
+             request=compact, **details)
+
+    def _run_legacy_serial(session_id, request, config, model_path, context_length, stop_event):
+        with state.execution_lock:
+            with state.lock:
+                request_engine = state.request_engine
+                state.request_engine = None
+                state.request_engine_identity = None
+                if state.engine is request_engine and request_engine is not None:
+                    state.engine = None
+                    state.adapter = None
+            if request_engine is not None:
+                request_engine.close()
+            run_inference(session_id, request, config, model_path, context_length, stop_event)
+
+    capacity = max_queue_capacity
+    if capacity is None:
+        try:
+            capacity = int(os.environ.get("MEMFLOW_MAX_QUEUE_CAPACITY", "16"))
+        except ValueError:
+            capacity = 16
+    try:
+        max_sessions = max(1, int(os.environ.get("MEMFLOW_MAX_CONCURRENT_SESSIONS", "2")))
+    except ValueError:
+        max_sessions = 2
+    state.request_manager = RequestManager(lambda request, manager: None,
+                                           session_factory=create_queued_session,
+                                           max_concurrent_sessions=max_sessions,
+                                           max_queue_capacity=max(1, capacity),
+                                           on_event=request_event)
+
+    def tokenize_for_request(model_path, prompt):
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
+        return tokenizer(prompt, return_tensors="pt")["input_ids"][0].tolist()
+
+    def estimate_request(request, descriptor, runtime, model_path):
+        import json
+        model_config = json.loads((model_path / "config.json").read_text())
+        sequence = len(request.input_tokens) + int(request.generation_parameters["max_new_tokens"])
+        if sequence > int(descriptor["context_length"]):
+            return None, f"prompt plus requested tokens exceed the checkpoint context length ({descriptor['context_length']})"
+        layers = int(model_config.get("n_layer", 12))
+        hidden = int(model_config.get("n_embd", 768))
+        # GPT-2 uses float32 computation in the current adapter. Estimate the
+        # projected KV history when enabled, otherwise a conservative one-layer
+        # activation workspace; this is admission guidance, not a process-RSS cap.
+        estimate = (2 * layers * hidden * sequence * 4 if runtime["kv_cache"]
+                    else 8 * hidden * sequence * 4)
+        limit = min(runtime["budget_bytes"], runtime.get("kv_budget_bytes") or runtime["budget_bytes"])
+        if estimate > limit:
+            kind = "projected KV-cache" if runtime["kv_cache"] else "estimated request workspace"
+            return estimate, f"{kind} estimate ({estimate} bytes) exceeds configured request capacity ({limit} bytes)"
+        return estimate, None
+
     @app.get("/api/health", response_model=StatusResponse)
     async def health():
+        requests = state.request_manager.list(limit=1)
+        active = requests.get("active")
+        if active is not None and not (state.future is not None and not state.future.done()):
+            return StatusResponse(timestamp=_now(), session_id=active["request_id"], status="running")
+        if requests["queued_count"] and state.status == "idle":
+            return StatusResponse(timestamp=_now(), session_id=requests["queued"][0]["request_id"], status="queued")
+        if not requests["active_count"] and not (state.future is not None and not state.future.done()):
+            return StatusResponse(timestamp=_now(), session_id=state.session_id, status="idle")
         return StatusResponse(timestamp=_now(), session_id=state.session_id, status=state.status)
 
     @app.get("/api/system", response_model=SystemResponse)
@@ -327,6 +489,67 @@ def create_app():
     @app.get("/api/inference/session", response_model=SessionResponse)
     async def inference_session():
         return SessionResponse(timestamp=_now(), session=session_snapshot())
+
+    @app.get("/api/requests", response_model=RequestListResponse)
+    async def list_requests(limit: int = 100):
+        return RequestListResponse(**state.request_manager.list(limit))
+
+    @app.post("/api/requests", response_model=RequestResponse, status_code=202)
+    async def submit_request(body: RequestSubmission):
+        submitted_at = _now()
+        if not body.prompt.strip():
+            raise HTTPException(422, "prompt must contain non-whitespace text")
+        descriptors, paths = available_models()
+        model_path = paths.get(body.model_id)
+        if model_path is None:
+            raise HTTPException(404, "local GPT-2 checkpoint is unavailable; see GET /api/models")
+        descriptor = next(item for item in descriptors if item["id"] == body.model_id)
+        with state.lock:
+            base = EngineConfig.from_mapping({key: value for key, value in state.config.items()
+                                              if key not in {"model", "telemetry_interval_seconds"}})
+        try:
+            runtime_update = body.runtime.model_dump(exclude_unset=True) if body.runtime else {}
+            runtime = base.updated({key: value for key, value in runtime_update.items()
+                                    if value is not None}).to_dict()
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if runtime["device"] == "mps" and not mps_available():
+            raise HTTPException(422, "MPS is unavailable; select CPU or auto")
+        try:
+            tokens = await asyncio.to_thread(tokenize_for_request, model_path, body.prompt)
+        except Exception as exc:
+            raise HTTPException(422, f"could not tokenize request with the local checkpoint: {exc}") from exc
+        parameters = {"max_new_tokens": body.max_new_tokens, "temperature": body.temperature,
+                      "top_k": body.top_k, "top_p": body.top_p, "seed": body.seed,
+                      "runtime": runtime}
+        request = InferenceRequest(model_id=body.model_id, input_tokens=tokens,
+                                   generation_parameters=parameters, prompt=body.prompt,
+                                   created_at=submitted_at)
+        try:
+            with state.lock:
+                snapshot = state.request_manager.submit(
+                    request, admission_check=lambda item: estimate_request(item, descriptor, runtime, model_path))
+        except OverflowError as exc:
+            raise HTTPException(429, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return RequestResponse(timestamp=_now(), request=snapshot)
+
+    @app.get("/api/requests/{request_id}", response_model=RequestResponse)
+    async def get_request(request_id: str):
+        snapshot = state.request_manager.get(request_id)
+        if snapshot is None:
+            raise HTTPException(404, "inference request not found")
+        return RequestResponse(timestamp=_now(), request=snapshot)
+
+    @app.post("/api/requests/{request_id}/cancel", response_model=RequestCancelResponse)
+    async def cancel_request(request_id: str):
+        before = state.request_manager.get(request_id)
+        snapshot = state.request_manager.cancel(request_id)
+        if snapshot is None:
+            raise HTTPException(404, "inference request not found")
+        return RequestCancelResponse(timestamp=_now(), request=snapshot,
+                                     cancellation_requested=before["state"] not in {"Completed", "Cancelled", "Failed"})
 
     @app.get("/api/config", response_model=ConfigResponse)
     async def get_config():
@@ -367,7 +590,7 @@ def create_app():
     @app.post("/api/config", response_model=ConfigResponse)
     async def set_config(request: ConfigUpdate):
         with state.lock:
-            if state.future is not None and not state.future.done():
+            if (state.future is not None and not state.future.done()) or state.request_manager.has_requests:
                 raise HTTPException(409, "cannot change configuration during inference")
             updates = request.model_dump(exclude_unset=True)
             if any(value is None for key, value in updates.items() if key not in {"kv_budget_bytes", "min_budget_bytes", "max_budget_bytes"}):
@@ -414,12 +637,14 @@ def create_app():
         with state.lock:
             engine = state.engine
             snapshot = state.last_engine_snapshot or {}
-            return {"timestamp": _now(), "session_id": state.session_id,
-                    "configuration": engine.configuration() if engine else snapshot.get("configuration", {key: value for key, value in state.config.items()
-                                                                                                            if key not in {"model", "telemetry_interval_seconds"}}),
-                    "execution": engine.execution_state() if engine else snapshot.get("execution"),
-                    "memory": engine.memory_snapshot() if engine else snapshot.get("memory"),
-                    "metrics": engine.metrics_snapshot() if engine else snapshot.get("metrics")}
+            session_id = state.session_id
+            fallback_config = {key: value for key, value in state.config.items()
+                               if key not in {"model", "telemetry_interval_seconds"}}
+        return {"timestamp": _now(), "session_id": session_id,
+                "configuration": engine.configuration() if engine else snapshot.get("configuration", fallback_config),
+                "execution": engine.execution_state() if engine else snapshot.get("execution"),
+                "memory": engine.memory_snapshot() if engine else snapshot.get("memory"),
+                "metrics": engine.metrics_snapshot() if engine else snapshot.get("metrics")}
 
     @app.get("/api/benchmarks")
     async def benchmarks():
@@ -428,7 +653,7 @@ def create_app():
     @app.post("/api/inference/start", response_model=StatusResponse)
     async def start(request: InferenceStart):
         with state.lock:
-            if state.future is not None and not state.future.done():
+            if (state.future is not None and not state.future.done()) or state.request_manager.has_requests:
                 raise HTTPException(409, "an inference session is already running")
             if not request.prompt.strip():
                 raise HTTPException(422, "prompt must contain non-whitespace text")
@@ -459,13 +684,24 @@ def create_app():
             state.execution_plan = None; state.schedule_snapshot = None; state.timeline_snapshot = []
             state.last_engine_snapshot = None
             emit("inference_started", session_id)
-            state.future = state.executor.submit(run_inference, session_id, request, runtime,
-                                                  paths[request.model_id], descriptor["context_length"], stop_event)
+            state.future = state.executor.submit(
+                lambda: _run_legacy_serial(session_id, request, runtime, paths[request.model_id],
+                                           descriptor["context_length"], stop_event))
             return StatusResponse(timestamp=_now(), session_id=session_id, status="running")
 
     @app.post("/api/inference/stop", response_model=StatusResponse)
     async def stop():
         with state.lock:
+            legacy_running = state.future is not None and not state.future.done()
+            if not legacy_running and state.request_manager.busy:
+                listing = state.request_manager.list(limit=1)
+                if listing["active_count"] > 1:
+                    raise HTTPException(409, "multiple sessions are active; cancel a specific request by ID")
+                active = listing.get("active")
+                if active:
+                    state.request_manager.cancel(active["request_id"])
+                    return StatusResponse(timestamp=_now(), session_id=active["request_id"],
+                                          status="cancelling", message="request cancellation requested")
             if state.status not in {"running", "cancelling"} or state.stop_event is None:
                 return StatusResponse(timestamp=_now(), session_id=state.session_id, status=state.status, message="no running session")
             state.stop_event.set()

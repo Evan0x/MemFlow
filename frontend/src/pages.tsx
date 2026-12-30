@@ -1,10 +1,12 @@
-import { memo, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 import { Activity, Boxes, Database, Gauge, HardDrive, MemoryStick, Zap } from 'lucide-react'
 import { Area, AreaChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { useRuntimeStore } from './store/useRuntimeStore'
 import { EmptyState, MetricCard, Panel, StatusIndicator } from './components/ui'
+import { api } from './lib/api'
+import type { InferenceRequestRecord, RequestListResponse } from './types/api'
 
 const formatBytes = (value: number | null | undefined) => value == null ? 'Unavailable' : value > 1024 ** 3 ? `${(value / 1024 ** 3).toFixed(2)} GB` : value > 1024 ** 2 ? `${(value / 1024 ** 2).toFixed(1)} MB` : `${Math.round(value / 1024)} KB`
 const metricValue = (metrics: any, key: string, formatter = (v: number) => String(v)) => { const metric = metrics?.[key]; return !metric?.available || metric.value == null ? 'Unavailable' : formatter(metric.value) }
@@ -15,7 +17,38 @@ export function Overview() {
     <div className="mb-4 flex items-center justify-between"><StatusIndicator status={connection === 'connected' ? (health?.status === 'running' ? 'busy' : 'online') : 'offline'} label={connection !== 'connected' ? 'Telemetry disconnected' : stream === 'connected' ? 'Live telemetry' : 'Polling telemetry'} /><span className="text-xs text-zinc-500">{session?.model_id || String(config?.config.model || 'gpt2')} · {String(session?.runtime.resolved_device || session?.runtime.device || config?.config.device || 'cpu').toUpperCase()}</span></div>
     <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4"><MetricCard label="Process RSS" value={metricValue(m, 'process_rss', formatBytes)} detail="Actual process memory, including runtime and activations" icon={MemoryStick}/><MetricCard label="Managed cache" value={metricValue(m, 'managed_cache', formatBytes)} detail="Resident managed weights and KV blocks; excludes activations and runtime" icon={Database} tone="green"/><MetricCard label="Current budget" value={metricValue(m, 'current_budget', formatBytes)} detail="Shared capacity for resident weights, KV blocks, and transfer reservations" icon={HardDrive}/><MetricCard label="Cache hit rate" value={metricValue(m, 'cache_hit_rate', v => `${(v * 100).toFixed(1)}%`)} detail="Hits divided by observed tensor-cache accesses" icon={Activity} tone="amber"/><MetricCard label="Tokens / second" value={metricValue(m, 'throughput', v => `${v.toFixed(2)} tok/s`)} detail="Generated output tokens per second after the first token" icon={Zap}/><MetricCard label="Time to first token" value={metricValue(m, 'time_to_first_token', v => `${(v * 1000).toFixed(2)} ms`)} detail="Request start to first generated token" icon={Gauge}/><MetricCard label="Inference latency" value={metricValue(m, 'inference_latency', v => `${v.toFixed(2)} s`)} detail="Elapsed time for the current or most recent inference" icon={Gauge}/><MetricCard label="Evictions" value={metricValue(m, 'eviction_count')} detail="Managed resident tensors evicted" icon={Boxes}/></div>
     <div className="mt-4"><Panel title="Memory over time" description="Process RSS and logical managed weight-cache bytes sampled from backend telemetry."><HistoryChart history={history}/></Panel></div>
+    <div className="mt-4"><RequestQueuePanel /></div>
   </Page>
+}
+
+function RequestQueuePanel() {
+  const [queue, setQueue] = useState<RequestListResponse | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [cancelling, setCancelling] = useState<string | null>(null)
+  useEffect(() => {
+    let alive = true
+    const refresh = () => { void api.requests().then(value => { if (alive) { setQueue(value); setError(null) } }).catch(reason => { if (alive) setError(reason instanceof Error ? reason.message : 'Request queue unavailable') }) }
+    refresh()
+    const interval = window.setInterval(refresh, 1500)
+    return () => { alive = false; window.clearInterval(interval) }
+  }, [])
+  const cancel = async (requestId: string) => {
+    setCancelling(requestId)
+    try { await api.cancelRequest(requestId); setQueue(await api.requests()) }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not cancel request') }
+    finally { setCancelling(null) }
+  }
+  const records = queue ? [...queue.active_sessions, ...queue.requests.slice().reverse().filter(item => !queue.active_sessions.some(active => active.request_id === item.request_id)).slice(0, 12)] : []
+  return <Panel title="Request queue" description={queue ? `FIFO admission · ${queue.queued_count} queued · ${queue.active_count}/${queue.max_concurrent_sessions} active · ${queue.completed_count} completed · queue capacity ${queue.capacity}` : 'FIFO request admission and cooperative session metrics.'}>
+    {error ? <EmptyState title="Request queue unavailable" description={error}/> : !queue ? <EmptyState loading title="Loading request queue" description="Reading live request lifecycle state from the backend."/> : !records.length ? <EmptyState title="No inference requests" description="Requests submitted through the request API will appear with their lifecycle and timing metrics."/> : <div className="overflow-x-auto"><table className="w-full min-w-[1050px] text-left text-xs"><thead><tr className="border-b border-zinc-800 text-zinc-500"><th className="pb-3">Request</th><th className="pb-3">Model</th><th className="pb-3">State</th><th className="pb-3">Wait</th><th className="pb-3">Execution</th><th className="pb-3">TTFT</th><th className="pb-3">End to end</th><th className="pb-3">Tokens</th><th className="pb-3">Tokens/s</th><th className="pb-3">KV resident</th><th className="pb-3">Estimate</th><th className="pb-3">Action</th></tr></thead><tbody>{records.map(request => <RequestRow key={request.request_id} request={request} cancelling={cancelling === request.request_id} onCancel={() => void cancel(request.request_id)}/>)}</tbody></table></div>}
+  </Panel>
+}
+
+function RequestRow({ request, cancelling, onCancel }: { request: InferenceRequestRecord; cancelling: boolean; onCancel: () => void }) {
+  const metrics = request.metrics
+  const seconds = (value: number | null | undefined) => value == null ? '—' : `${value.toFixed(2)} s`
+  const terminal = ['Completed', 'Cancelled', 'Failed'].includes(request.state)
+  return <tr className="border-b border-zinc-800/60"><td className="mono py-3 text-zinc-400" title={request.request_id}>{request.request_id.slice(0, 10)}</td><td className="py-3 text-zinc-300">{request.model_id}</td><td className={`py-3 ${request.state === 'Failed' ? 'text-red-400' : request.state === 'Completed' ? 'text-emerald-400' : 'text-violet-300'}`}>{request.state}{request.error && <span className="ml-2 text-zinc-500" title={request.error}>· error</span>}</td><td className="mono py-3 text-zinc-400">{seconds(metrics.waiting_seconds)}</td><td className="mono py-3 text-zinc-400">{seconds(metrics.execution_seconds)}</td><td className="mono py-3 text-zinc-400">{seconds(metrics.time_to_first_token_seconds)}</td><td className="mono py-3 text-zinc-400">{seconds(metrics.end_to_end_seconds)}</td><td className="mono py-3 text-zinc-400">{request.generated_tokens}</td><td className="mono py-3 text-zinc-400">{request.session_metrics?.tokens_per_second?.toFixed(2) ?? '—'}</td><td className="mono py-3 text-zinc-400">{request.session_metrics ? formatBytes(request.session_metrics.kv_resident_bytes) : '—'}</td><td className="mono py-3 text-zinc-400">{formatBytes(request.estimated_memory_bytes)}</td><td className="py-2">{terminal ? <span className="text-zinc-600">—</span> : <button type="button" disabled={cancelling} onClick={onCancel} className="rounded border border-zinc-700 px-2 py-1 text-zinc-300 hover:border-red-500/60 hover:text-red-300 disabled:opacity-50">{cancelling ? 'Stopping…' : 'Cancel'}</button>}</td></tr>
 }
 
 export function Memory() {
