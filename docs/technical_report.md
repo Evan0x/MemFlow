@@ -42,4 +42,4 @@ on another machine.
 
 ## Limitations
 
-Logical bytes read by `TensorStorage` are not physical SSD reads; filesystem and OS caches can satisfy them. The GPT-2 path recomputes context instead of using a KV cache, and cache budgets exclude activations and runtime overhead. Results are CPU- and workload-dependent. The adaptive urgency heuristic assumes configured sequential order is representative and does not model branches or loops.
+Logical bytes read by `TensorStorage` are not physical SSD reads; filesystem and OS caches can satisfy them. GPT-2 recomputes context by default; optional block-based KV reuse was not part of these measurements. Cache budgets exclude activations and runtime overhead. Results are CPU- and workload-dependent. The adaptive urgency heuristic assumes configured sequential order is representative and does not model branches or loops.

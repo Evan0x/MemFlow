@@ -24,9 +24,27 @@ class ConfigUpdate(BaseModel):
     telemetry_interval_seconds: Optional[float] = Field(default=None, ge=0.1, le=60)
 
 
+class InferenceRuntime(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    budget_bytes: int = Field(gt=0)
+    policy: str = Field(pattern=r"^(fifo|lru|lfu|adaptive)$")
+    prefetch_depth: int = Field(ge=0, le=12)
+    kv_cache: bool
+    kv_block_size: int = Field(ge=1, le=1024)
+    kv_budget_bytes: Optional[int] = Field(default=None, gt=0)
+    quantization: str = Field(pattern=r"^(fp32|fp16|int8)$")
+
+
 class InferenceStart(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model_id: str = Field(default="gpt2", pattern=r"^(gpt2|local:[A-Za-z0-9._-]+)$")
     prompt: str = Field(min_length=1)
     max_new_tokens: int = Field(default=20, ge=1, le=4096)
+    temperature: float = Field(default=1.0, gt=0, le=5)
+    top_k: int = Field(default=0, ge=0, le=50257)
+    top_p: float = Field(default=1.0, gt=0, le=1)
+    seed: Optional[int] = Field(default=None, ge=0, le=9223372036854775807)
+    runtime: Optional[InferenceRuntime] = None
 
 
 class StatusResponse(BaseModel):
@@ -42,6 +60,11 @@ class TelemetryResponse(BaseModel):
     metrics: Dict[str, Metric]
     registry: List[Dict[str, Any]] = []
     events: List[Dict[str, Any]] = []
+
+
+class SessionResponse(BaseModel):
+    timestamp: float
+    session: Optional[Dict[str, Any]] = None
 
 
 class ConfigResponse(BaseModel):

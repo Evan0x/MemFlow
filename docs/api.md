@@ -27,6 +27,7 @@ Endpoints:
 - `GET /api/health` — service and inference status.
 - `GET /api/system` — host, Python, CPU, and total-memory information.
 - `GET /api/models` — supported model descriptors.
+- `GET /api/inference/session` — current or last session snapshot, generated text, bounded KV samples, events, and final metrics.
 - `GET /api/config` — saved configuration for the next inference session.
 - `GET /api/config/capabilities` — editable fields, choices, limits, reload requirements, and unavailable engine controls.
 - `POST /api/config` — validate and save settings while no inference worker is active. Unknown settings are rejected. `kv_budget_bytes: null` restores the adapter default.
@@ -38,6 +39,32 @@ Endpoints:
   returns a session ID.
 - `POST /api/inference/stop` — requests cooperative cancellation.
 - `WS /ws/metrics` — periodically streams telemetry and recent bounded events.
+
+The inference start request accepts `model_id`, `prompt`, `max_new_tokens`,
+`temperature`, `top_k`, `top_p`, optional `seed`, and optional per-session
+`runtime` settings (`budget_bytes`, `policy`, `prefetch_depth`, `kv_cache`,
+`kv_block_size`, optional `kv_budget_bytes`, `quantization`). Defaults in the
+Python adapter remain greedy. Non-default sampling parameters use CPU
+multinomial sampling; a seed uses a local PyTorch generator. The API validates
+the tokenized prompt plus requested output against the checkpoint context.
+
+The API never accepts a checkpoint path from the browser. Place a complete
+GPT-2 checkpoint in `models/<name>/` (or set `MEMFLOW_MODEL_DIR` before starting
+the server). Each model directory needs `config.json`, `model.safetensors`, and
+either `tokenizer.json` or both `vocab.json` and `merges.txt`. A complete
+locally cached Hugging Face `gpt2` snapshot is also discovered. Missing
+checkpoints appear as unavailable in `GET /api/models`; the API does not
+download them. Generated model storage uses a temporary disk directory per
+session and is cleaned up afterward.
+
+WebSocket frames include the latest session snapshot. `token_generated`
+events contain the actual token ID and decoded text delta, while the snapshot
+contains the authoritative accumulated text for reconnection. Storage reads,
+completed prefetch bytes, and evictions appear only when observed counters
+change. The event queue and KV history are bounded. Time to first token is
+measured from API worker start and includes tokenizer and model loading;
+throughput is measured after the first token. Peak RSS is sampled, not a
+guaranteed process maximum.
 
 Metric values include a unit, timestamp context, availability flag, and an
 optional reason when unsupported or inactive. Inference is executed in a
@@ -52,6 +79,6 @@ weight-cache budget, coupled prefetch depth and scheduler lookahead, optional
 KV cache and RAM budget, and FP32/FP16/INT8 weight storage. Independent
 lookahead, dynamic budget control, custom adaptive coefficients, and KV policy
 selection are not wired into this API. These are reported as unavailable by
-the capabilities endpoint. Model and weight settings take effect after a new
+the capabilities endpoint. Weight settings take effect after a new
 model load; existing inference sessions use a snapshot. The recorded benchmark
 comparison uses the small sequential benchmark model, not GPT-2 generation.

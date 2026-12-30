@@ -1,4 +1,4 @@
-import type { BenchmarksResponse, ConfigCapabilitiesResponse, ConfigResponse, ConfigUpdate, ExecutionResponse, InferenceStart, ModelsResponse, StatusResponse, SystemResponse, TelemetryResponse } from '../types/api'
+import type { BenchmarksResponse, ConfigCapabilitiesResponse, ConfigResponse, ConfigUpdate, ExecutionResponse, InferenceStart, ModelsResponse, SessionResponse, StatusResponse, SystemResponse, TelemetryResponse } from '../types/api'
 
 const BASE_URL = (import.meta.env.VITE_MEMFLOW_API_URL || 'http://127.0.0.1:8000').replace(/\/$/, '')
 
@@ -22,5 +22,6 @@ export const api = {
   benchmarks: () => request<BenchmarksResponse>('/api/benchmarks'),
   startInference: (body: InferenceStart) => request<StatusResponse>('/api/inference/start', { method: 'POST', body: JSON.stringify(body) }),
   stopInference: () => request<StatusResponse>('/api/inference/stop', { method: 'POST' }),
+  inferenceSession: () => request<SessionResponse>('/api/inference/session'),
   metricsSocket: () => `${BASE_URL.replace(/^http/, 'ws')}/ws/metrics`,
 }

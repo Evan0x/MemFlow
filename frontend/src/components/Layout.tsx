@@ -3,7 +3,7 @@ import { NavLink, Outlet } from 'react-router-dom'
 import { Activity, BarChart3, Boxes, BrainCircuit, ChevronLeft, ChevronRight, Cpu, GitBranch, Menu, Settings, SlidersHorizontal, X } from 'lucide-react'
 import { useRuntimeStore } from '../store/useRuntimeStore'
 import { api } from '../lib/api'
-import type { TelemetryResponse } from '../types/api'
+import type { InferenceSession, TelemetryResponse } from '../types/api'
 import { StatusIndicator } from './ui'
 
 const links = [
@@ -16,7 +16,7 @@ export function Layout() {
   useEffect(() => { refresh(); const timer = window.setInterval(refresh, 2000); return () => window.clearInterval(timer) }, [refresh])
   useEffect(() => {
     let active = true; let socket: WebSocket | null = null; let retry = 500; let timer: number | undefined
-    const connect = () => { if (!active) return; socket = new WebSocket(api.metricsSocket()); socket.onopen = () => { retry = 500 }; socket.onmessage = event => { try { const payload = JSON.parse(event.data); const telemetry = payload.telemetry as TelemetryResponse; if (telemetry) useRuntimeStore.getState().applyTelemetry(telemetry) } catch { /* ignore malformed telemetry */ } }; socket.onclose = () => { useRuntimeStore.setState({ connection: 'disconnected' }); if (active) { timer = window.setTimeout(connect, retry); retry = Math.min(retry * 2, 10000) } }; socket.onerror = () => socket?.close() }
+    const connect = () => { if (!active) return; socket = new WebSocket(api.metricsSocket()); socket.onopen = () => { retry = 500 }; socket.onmessage = event => { try { const payload = JSON.parse(event.data); const telemetry = payload.telemetry as TelemetryResponse; if (telemetry) useRuntimeStore.getState().applyTelemetry(telemetry); if (payload.session) useRuntimeStore.getState().applySession(payload.session as InferenceSession) } catch { /* ignore malformed telemetry */ } }; socket.onclose = () => { useRuntimeStore.setState({ connection: 'disconnected' }); if (active) { timer = window.setTimeout(connect, retry); retry = Math.min(retry * 2, 10000) } }; socket.onerror = () => socket?.close() }
     connect(); return () => { active = false; if (timer) window.clearTimeout(timer); socket?.close() }
   }, [])
   const sidebar = <aside className={`${collapsed ? 'w-[72px]' : 'w-64'} flex-shrink-0 border-r border-zinc-800 bg-[#0c0c0e] transition-all duration-200 max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-30 ${mobile ? 'max-md:translate-x-0' : 'max-md:-translate-x-full'}`}>

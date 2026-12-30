@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import platform
+import tempfile
 import time
 import uuid
 from collections import deque
@@ -14,8 +15,10 @@ from typing import Optional
 
 import psutil
 
+from .models import available_models
 from .schemas import (ConfigCapabilitiesResponse, ConfigFieldCapability, ConfigResponse, ConfigUpdate,
-                      InferenceStart, ModelsResponse, StatusResponse, SystemResponse, TelemetryResponse, Metric)
+                      InferenceStart, ModelsResponse, SessionResponse, StatusResponse, SystemResponse,
+                      TelemetryResponse, Metric)
 
 
 class _State:
@@ -30,9 +33,12 @@ class _State:
         self.stop_event: Optional[Event] = None
         self.adapter = None
         self.metrics = {}
+        self.session = None
+        self.next_event_id = 0
         self.execution_plan = None
         self.schedule_snapshot = None
         self.events = deque(maxlen=512)
+        self.subscribers = set()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="memflow-api")
 
 
@@ -55,6 +61,30 @@ def create_app():
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost", "http://127.0.0.1"],
                        allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
                        allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+    def emit(event, session_id=None, **details):
+        with state.lock:
+            state.next_event_id += 1
+            state.events.append({"id": state.next_event_id, "timestamp": _now(), "event": event,
+                                 "session_id": session_id or state.session_id, **details})
+            if event in {"token_generated", "model_loading", "inference_loaded", "completed",
+                         "cancelled", "error", "inference_started", "inference_stop_requested"}:
+                for loop, signal in tuple(state.subscribers):
+                    try:
+                        loop.call_soon_threadsafe(signal.set)
+                    except RuntimeError:
+                        state.subscribers.discard((loop, signal))
+
+    def session_snapshot():
+        with state.lock:
+            if state.session is None:
+                return None
+            snapshot = dict(state.session)
+            snapshot["kv_history"] = list(snapshot.get("kv_history", []))
+            snapshot["summary"] = dict(snapshot.get("summary", {}))
+            snapshot["events"] = [dict(event) for event in state.events
+                                  if event.get("session_id") == state.session_id][-80:]
+            return snapshot
 
     def telemetry():
         with state.lock:
@@ -82,6 +112,7 @@ def create_app():
                 "eviction_count": _metric(manager.eviction_count if manager else None, "count", bool(manager), "inference not active" if not manager else None),
                 "prefetch_wait_seconds": _metric(getattr(getattr(adapter, "scheduler", None), "io_wait_seconds", None), "seconds", bool(adapter), "inference not active" if not adapter else None),
                 "inference_latency": _metric(state.metrics.get("latency"), "seconds", "latency" in state.metrics, "not available" if "latency" not in state.metrics else None),
+                "time_to_first_token": _metric(state.metrics.get("ttft"), "seconds", "ttft" in state.metrics, "first token not generated" if "ttft" not in state.metrics else None),
                 "throughput": _metric(state.metrics.get("throughput"), "tokens/second", "throughput" in state.metrics, "not available" if "throughput" not in state.metrics else None),
                 "kv_logical": _metric(kv.logical_bytes if kv else None, "bytes", bool(kv), "KV cache disabled" if not kv else None),
                 "kv_resident": _metric(kv.resident_bytes if kv else None, "bytes", bool(kv), "KV cache disabled" if not kv else None),
@@ -89,42 +120,150 @@ def create_app():
             }
             return TelemetryResponse(timestamp=_now(), session_id=state.session_id, metrics=metrics, registry=registry, events=list(state.events)[-64:])
 
-    def run_inference(session_id, request, config, stop_event):
+    def run_inference(session_id, request, config, model_path, context_length, stop_event):
         adapter = None
+        storage_dir = None
+        request_started = time.perf_counter()
         try:
             from transformers import AutoTokenizer
             from ..gpt2 import GPT2Adapter
-            tokenizer = AutoTokenizer.from_pretrained(config["model"])
-            adapter = GPT2Adapter.from_pretrained(config["model"], budget_bytes=config["budget_bytes"],
+            from ..storage import TensorStorage
+            emit("model_loading", session_id)
+            tokenizer = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
+            inputs = tokenizer(request.prompt, return_tensors="pt")["input_ids"]
+            if inputs.shape[1] + request.max_new_tokens > context_length:
+                raise ValueError(f"prompt plus requested tokens exceed the checkpoint context length ({context_length})")
+            if stop_event.is_set():
+                with state.lock:
+                    state.status = "cancelled"; state.session["status"] = "cancelled"; state.session["updated_at"] = _now()
+                    state.session["elapsed_seconds"] = time.perf_counter() - request_started
+                    state.session["summary"] = {"generated_tokens": 0, "elapsed_seconds": state.session["elapsed_seconds"],
+                                                "time_to_first_token": None, "tokens_per_second": None}
+                    emit("cancelled", session_id)
+                return
+            storage_dir = tempfile.TemporaryDirectory(prefix="memflow-api-")
+            adapter = GPT2Adapter.from_pretrained(str(model_path), storage=TensorStorage(storage_dir.name),
+                budget_bytes=config["budget_bytes"],
                 policy=config["policy"], prefetch_depth=config["prefetch_depth"], use_kv_cache=config["kv_cache"],
                 kv_block_size=config["kv_block_size"], kv_budget_bytes=config["kv_budget_bytes"],
                 quantization_policy=config["quantization"])
             with state.lock:
                 state.adapter = adapter
-                state.events.append({"timestamp": _now(), "event": "inference_loaded", "session_id": session_id})
-            inputs = tokenizer(request.prompt, return_tensors="pt")["input_ids"]
-            started = time.perf_counter()
-            output, metrics = adapter.generate(inputs, request.max_new_tokens, stop_event=stop_event)
-            elapsed = time.perf_counter() - started
+                state.session["load_seconds"] = time.perf_counter() - request_started
+                state.session["peak_rss_bytes"] = max(state.session.get("peak_rss_bytes") or 0,
+                                                      psutil.Process().memory_info().rss)
+                state.session["updated_at"] = _now()
+                emit("inference_loaded", session_id, load_seconds=state.session["load_seconds"])
+            if stop_event.is_set():
+                with state.lock:
+                    state.status = "cancelled"; state.session["status"] = "cancelled"; state.session["updated_at"] = _now()
+                    state.session["elapsed_seconds"] = time.perf_counter() - request_started
+                    state.session["summary"] = {"generated_tokens": 0, "elapsed_seconds": state.session["elapsed_seconds"],
+                                                "load_seconds": state.session.get("load_seconds"),
+                                                "time_to_first_token": None, "tokens_per_second": None}
+                    emit("cancelled", session_id)
+                return
+            generated_ids = []
+            previous_text = ""
+            previous_read = 0
+            previous_prefetch = 0
+            previous_evictions = 0
+
+            def on_token(token_id, count, _generation_elapsed, _first):
+                nonlocal previous_text, previous_read, previous_prefetch, previous_evictions
+                generated_ids.append(token_id)
+                decoded = tokenizer.decode(generated_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+                delta = decoded[len(previous_text):] if decoded.startswith(previous_text) else None
+                previous_text = decoded
+                elapsed = time.perf_counter() - request_started
+                manager = adapter.memory_manager
+                prefetch_bytes = adapter._prefetcher.stats.bytes_loaded
+                storage_bytes = adapter.storage.stats.bytes_read
+                evictions = manager.eviction_count
+                kv = adapter.kv_cache
+                rss = psutil.Process().memory_info().rss
+                with state.lock:
+                    first = state.metrics.get("ttft", elapsed)
+                    throughput = (count - 1) / max(elapsed - first, 1e-9) if count > 1 else None
+                    state.metrics.update({"latency": elapsed, "ttft": first, "generated_tokens": count})
+                    if throughput is not None:
+                        state.metrics["throughput"] = throughput
+                    state.session.update({"generated_text": decoded, "generated_tokens": count,
+                                          "elapsed_seconds": elapsed, "time_to_first_token": first,
+                                          "tokens_per_second": throughput,
+                                          "updated_at": _now(),
+                                          "peak_rss_bytes": max(state.session.get("peak_rss_bytes") or 0, rss)})
+                    if kv is not None:
+                        history = state.session["kv_history"]
+                        history.append({"timestamp": _now(), "token": count, "logical_bytes": kv.logical_bytes,
+                                        "resident_bytes": kv.resident_bytes, "offloaded_bytes": kv.offloaded_bytes})
+                        if len(history) > 512:
+                            del history[:len(history) - 512]
+                    if storage_bytes > previous_read:
+                        emit("storage_read", session_id, bytes_read=storage_bytes - previous_read, total_bytes=storage_bytes)
+                    if prefetch_bytes > previous_prefetch:
+                        emit("prefetch_loaded", session_id, bytes_loaded=prefetch_bytes - previous_prefetch, total_bytes=prefetch_bytes)
+                    if evictions > previous_evictions:
+                        emit("evicted", session_id, count=evictions - previous_evictions, total_count=evictions)
+                    emit("token_generated", session_id, token_index=count, token_id=token_id,
+                         text_delta=delta, replace_text=decoded if delta is None else None)
+                previous_read, previous_prefetch, previous_evictions = storage_bytes, prefetch_bytes, evictions
+
+            output, _ = adapter.generate(inputs, request.max_new_tokens, stop_event=stop_event,
+                                         temperature=request.temperature, top_k=request.top_k,
+                                         top_p=request.top_p, seed=request.seed, on_token=on_token)
+            elapsed = time.perf_counter() - request_started
             generated = max(0, output.shape[1] - inputs.shape[1])
+            manager = adapter.memory_manager
+            kv = adapter.kv_cache
+            hits, misses = manager.cache_hits, manager.cache_misses
             with state.lock:
-                state.metrics = {"latency": metrics.time_to_first_token, "throughput": metrics.tokens_per_second,
-                                 "generated_tokens": generated, "kv_logical": metrics.kv_logical_bytes}
+                state.metrics["latency"] = elapsed
+                state.session["elapsed_seconds"] = elapsed
+                state.session["status"] = "cancelled" if stop_event.is_set() else "completed"
+                state.session["updated_at"] = _now()
+                state.session["summary"] = {
+                    "generated_tokens": generated, "elapsed_seconds": elapsed,
+                    "load_seconds": state.session.get("load_seconds"),
+                    "time_to_first_token": state.session.get("time_to_first_token"),
+                    "tokens_per_second": state.session.get("tokens_per_second"),
+                    "peak_rss_bytes": state.session.get("peak_rss_bytes"),
+                    "peak_managed_bytes": manager.peak_managed_bytes,
+                    "cache_hits": hits, "cache_misses": misses,
+                    "cache_hit_rate": hits / (hits + misses) if hits + misses else None,
+                    "eviction_count": manager.eviction_count,
+                    "logical_bytes_read": adapter.storage.stats.bytes_read,
+                    "prefetch_bytes_loaded": adapter._prefetcher.stats.bytes_loaded,
+                    "kv_logical_bytes": kv.logical_bytes if kv else None,
+                    "kv_resident_bytes": kv.resident_bytes if kv else None,
+                    "kv_offloaded_bytes": kv.offloaded_bytes if kv else None,
+                    "kv_retrieval_seconds": kv.retrieval_seconds if kv else None,
+                }
                 state.execution_plan = adapter.execution_graph.to_dict() if hasattr(adapter, "execution_graph") else None
                 state.schedule_snapshot = {"decisions": [getattr(item, "__dict__", item) for item in getattr(adapter.scheduler, "decisions", [])],
                                            "metrics": {"missed_deadlines": getattr(adapter.scheduler, "missed_deadlines", 0),
                                                        "io_wait_seconds": getattr(adapter.scheduler, "io_wait_seconds", 0.0)}}
                 state.status = "cancelled" if stop_event.is_set() else "completed"
-                state.events.append({"timestamp": _now(), "event": state.status, "session_id": session_id,
-                                     "elapsed_seconds": elapsed, "generated_tokens": generated})
+                emit(state.status, session_id, elapsed_seconds=elapsed, generated_tokens=generated)
         except Exception as exc:
             with state.lock:
-                state.status = "error"; state.events.append({"timestamp": _now(), "event": "error", "message": str(exc)})
+                state.status = "error"
+                state.session["status"] = "error"
+                state.session["error"] = str(exc)
+                state.session["elapsed_seconds"] = time.perf_counter() - request_started
+                state.session["updated_at"] = _now()
+                emit("error", session_id, message=str(exc))
         finally:
-            if adapter is not None:
-                adapter.close()
-            with state.lock:
-                state.adapter = None
+            try:
+                if adapter is not None:
+                    adapter.close()
+                    if adapter.kv_cache is not None:
+                        adapter.kv_cache.clear()
+            finally:
+                with state.lock:
+                    state.adapter = None
+                if storage_dir is not None:
+                    storage_dir.cleanup()
 
     @app.get("/api/health", response_model=StatusResponse)
     async def health():
@@ -136,7 +275,12 @@ def create_app():
 
     @app.get("/api/models", response_model=ModelsResponse)
     async def models():
-        return ModelsResponse(timestamp=_now(), models=[{"id": "gpt2", "supported": True, "weights": "Hugging Face safetensors", "device": "cpu"}])
+        descriptors, _ = available_models()
+        return ModelsResponse(timestamp=_now(), models=descriptors)
+
+    @app.get("/api/inference/session", response_model=SessionResponse)
+    async def inference_session():
+        return SessionResponse(timestamp=_now(), session=session_snapshot())
 
     @app.get("/api/config", response_model=ConfigResponse)
     async def get_config():
@@ -150,7 +294,7 @@ def create_app():
         unavailable = lambda description, reason: ConfigFieldCapability(
             editable=False, description=description, reason=reason)
         return ConfigCapabilitiesResponse(timestamp=_now(), fields={
-            "model": unavailable("Only GPT-2 small is available through this API.", "Model selection is fixed to GPT-2 small."),
+            "model": unavailable("Saved default model is GPT-2 small.", "Choose another discovered local GPT-2 checkpoint per inference session in the Playground."),
             "policy": field("Resident weight eviction: FIFO favors age; LRU recency; LFU frequency; Adaptive uses observed cost, frequency, urgency and size.", choices=["fifo", "lru", "lfu", "adaptive"]),
             "budget_bytes": field("Managed weight-cache capacity in bytes. Activations, KV cache and runtime overhead are separate.", minimum=1),
             "prefetch_depth": field("Zero disables prefetch and predictive scheduling. The GPT-2 adapter uses this value for both prefetch depth and scheduler lookahead.", minimum=0, maximum=12),
@@ -220,32 +364,68 @@ def create_app():
         with state.lock:
             if state.future is not None and not state.future.done():
                 raise HTTPException(409, "an inference session is already running")
+            if not request.prompt.strip():
+                raise HTTPException(422, "prompt must contain non-whitespace text")
+            descriptors, paths = available_models()
+            if request.model_id not in paths:
+                raise HTTPException(404, "local GPT-2 checkpoint is unavailable; see GET /api/models")
+            descriptor = next(item for item in descriptors if item["id"] == request.model_id)
+            runtime = dict(state.config)
+            if request.runtime is not None:
+                runtime.update(request.runtime.model_dump())
             session_id = uuid.uuid4().hex; stop_event = Event()
             state.session_id, state.status, state.stop_event = session_id, "running", stop_event
-            state.metrics = {}; state.events.append({"timestamp": _now(), "event": "inference_started", "session_id": session_id})
-            state.future = state.executor.submit(run_inference, session_id, request, dict(state.config), stop_event)
+            state.metrics = {}
+            state.session = {"session_id": session_id, "status": "running", "model_id": request.model_id,
+                             "prompt": request.prompt, "generated_text": "", "generated_tokens": 0,
+                             "started_at": _now(), "elapsed_seconds": 0.0,
+                             "updated_at": _now(),
+                             "time_to_first_token": None, "tokens_per_second": None,
+                             "peak_rss_bytes": psutil.Process().memory_info().rss, "kv_history": [], "summary": {},
+                             "parameters": request.model_dump(exclude={"prompt", "runtime"}),
+                             "runtime": {key: runtime[key] for key in ("budget_bytes", "policy", "prefetch_depth", "kv_cache", "kv_block_size", "kv_budget_bytes", "quantization")}}
+            state.execution_plan = None; state.schedule_snapshot = None
+            emit("inference_started", session_id)
+            state.future = state.executor.submit(run_inference, session_id, request, runtime,
+                                                  paths[request.model_id], descriptor["context_length"], stop_event)
             return StatusResponse(timestamp=_now(), session_id=session_id, status="running")
 
     @app.post("/api/inference/stop", response_model=StatusResponse)
     async def stop():
         with state.lock:
-            if state.status != "running" or state.stop_event is None:
+            if state.status not in {"running", "cancelling"} or state.stop_event is None:
                 return StatusResponse(timestamp=_now(), session_id=state.session_id, status=state.status, message="no running session")
             state.stop_event.set()
-            state.events.append({"timestamp": _now(), "event": "inference_stop_requested", "session_id": state.session_id})
+            state.status = "cancelling"
+            if state.session is not None:
+                state.session["status"] = "cancelling"
+                state.session["updated_at"] = _now()
+            emit("inference_stop_requested", state.session_id)
             return StatusResponse(timestamp=_now(), session_id=state.session_id, status="cancelling")
 
     @app.websocket("/ws/metrics")
     async def websocket_metrics(websocket: WebSocket):
         await websocket.accept()
+        signal = asyncio.Event()
+        subscriber = (asyncio.get_running_loop(), signal)
+        with state.lock:
+            state.subscribers.add(subscriber)
         try:
             while True:
                 with state.lock:
                     events = list(state.events)[-32:]
-                await websocket.send_json({"telemetry": telemetry().model_dump(), "events": events})
-                await asyncio.sleep(max(0.1, float(state.config["telemetry_interval_seconds"])))
-        except (WebSocketDisconnect, asyncio.CancelledError):
+                await websocket.send_json({"telemetry": telemetry().model_dump(), "events": events,
+                                           "session": session_snapshot()})
+                try:
+                    await asyncio.wait_for(signal.wait(), timeout=max(0.1, float(state.config["telemetry_interval_seconds"])))
+                    signal.clear()
+                except asyncio.TimeoutError:
+                    pass
+        except (WebSocketDisconnect, asyncio.CancelledError, RuntimeError):
             return
+        finally:
+            with state.lock:
+                state.subscribers.discard(subscriber)
 
     return app
 

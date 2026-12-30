@@ -4,7 +4,7 @@ import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
 
 import torch
 from safetensors import safe_open
@@ -71,9 +71,18 @@ class GPT2Adapter:
             from transformers import AutoConfig
         except ImportError as exc:
             raise ImportError("install the 'transformers' dependency to use GPT2Adapter") from exc
-        config_path = hf_hub_download(model_id, "config.json", cache_dir=cache_dir)
-        checkpoint = hf_hub_download(model_id, "model.safetensors", cache_dir=cache_dir)
-        config = AutoConfig.from_pretrained(config_path)
+        local = Path(model_id).expanduser()
+        if local.is_dir():
+            config_path, checkpoint = local / "config.json", local / "model.safetensors"
+            if not config_path.is_file() or not checkpoint.is_file():
+                raise FileNotFoundError("local GPT-2 directory requires config.json and model.safetensors")
+            config = AutoConfig.from_pretrained(str(local), local_files_only=True)
+        else:
+            config_path = hf_hub_download(model_id, "config.json", cache_dir=cache_dir)
+            checkpoint = hf_hub_download(model_id, "model.safetensors", cache_dir=cache_dir)
+            config = AutoConfig.from_pretrained(config_path)
+        if config.model_type != "gpt2":
+            raise ValueError("only GPT-2 checkpoints are supported")
         return cls(config, Path(checkpoint), storage or TensorStorage(), budget_bytes, policy, prefetch_depth,
                    use_kv_cache, kv_block_size, kv_budget_bytes, quantization_policy, computation_dtype)
 
@@ -213,11 +222,19 @@ class GPT2Adapter:
         self.scheduler.export_json(path)
 
     def generate(self, input_ids: torch.Tensor, max_new_tokens: int = 20,
-                 attention_mask: Optional[torch.Tensor] = None, stop_event=None):
-        """Greedy generation; incremental KV reuse is opt-in."""
+                 attention_mask: Optional[torch.Tensor] = None, stop_event=None,
+                 temperature: float = 1.0, top_k: int = 0, top_p: float = 1.0,
+                 seed: Optional[int] = None,
+                 on_token: Optional[Callable[[int, int, float, float], None]] = None):
+        """Generate with optional CPU sampling and per-token progress callbacks."""
+        if max_new_tokens < 1 or temperature <= 0 or top_k < 0 or not 0 < top_p <= 1 or seed is not None and seed < 0:
+            raise ValueError("invalid generation parameters")
+        sample = temperature != 1.0 or top_k > 0 or top_p < 1.0 or seed is not None
+        generator = torch.Generator(device="cpu").manual_seed(seed) if seed is not None else None
         start = time.perf_counter()
         first = None
         result = input_ids
+        generated = 0
         for step in range(max_new_tokens):
             if stop_event is not None and stop_event.is_set():
                 break
@@ -226,12 +243,30 @@ class GPT2Adapter:
             if self.kv_cache is not None:
                 current_mask = torch.ones(result.shape[0], result.shape[1], dtype=torch.long, device=result.device)
             logits = self.forward(current, current_mask)
-            result = torch.cat([result, logits[:, -1:, :].argmax(dim=-1)], dim=1)
+            next_logits = logits[:, -1, :]
+            if sample:
+                next_logits = next_logits / temperature
+                if top_k:
+                    threshold = torch.topk(next_logits, min(top_k, next_logits.shape[-1]), dim=-1).values[:, -1:]
+                    next_logits = next_logits.masked_fill(next_logits < threshold, float("-inf"))
+                if top_p < 1.0:
+                    sorted_logits, sorted_indices = torch.sort(next_logits, descending=True, dim=-1)
+                    sorted_probs = torch.softmax(sorted_logits, dim=-1)
+                    remove = sorted_probs.cumsum(dim=-1) - sorted_probs > top_p
+                    sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+                    next_logits = torch.full_like(next_logits, float("-inf")).scatter_(1, sorted_indices, sorted_logits)
+                next_token = torch.multinomial(torch.softmax(next_logits, dim=-1), 1, generator=generator)
+            else:
+                next_token = next_logits.argmax(dim=-1, keepdim=True)
+            result = torch.cat([result, next_token], dim=1)
+            generated += 1
             if first is None:
                 first = time.perf_counter() - start
+            if on_token is not None:
+                on_token(int(next_token[0, 0]), generated, time.perf_counter() - start, first)
         elapsed = time.perf_counter() - start
         cache = self.kv_cache
-        metrics = GenerationMetrics(first or 0.0, max_new_tokens / max(elapsed - (first or 0.0), 1e-9),
+        metrics = GenerationMetrics(first or 0.0, (generated - 1) / max(elapsed - (first or 0.0), 1e-9) if generated > 1 else 0.0,
                                     self.memory_manager.process_memory(),
                                     cache.logical_bytes if cache else 0,
                                     cache.resident_bytes if cache else 0,

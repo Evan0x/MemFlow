@@ -129,14 +129,14 @@ demonstrate a universally superior eviction policy.
 
 ## Hardware requirements
 
-MemFlow currently targets CPU execution. Required RAM depends on activations and the cache budget; disk space must hold checkpoints and tensor files. GPT-2 weights require network access on first use unless already cached locally.
+MemFlow currently targets CPU execution. Required RAM depends on activations and the cache budget; disk space must hold checkpoints and tensor files. The CLI can download GPT-2 weights on first use. The local dashboard uses only checkpoints already present in `models/<name>/` or the Hugging Face cache.
 
 ## Limitations
 
-GPT-2 is the only real Transformer architecture supported. Generation recomputes the prompt each step and does not retain a KV cache. Cache budgets cover managed parameters only; activations, KV state, and Python/PyTorch runtime overhead are excluded. The adaptive policy is experimental and has not been claimed superior without benchmark evidence. GPU execution, universal model compatibility, and cloud infrastructure are not implemented.
+GPT-2 is the only real Transformer architecture supported. Generation recomputes the full context by default; an optional block-based KV cache supports incremental decoding. Cache budgets cover managed parameters only; activations, KV state, and Python/PyTorch runtime overhead are excluded. The adaptive policy is experimental and has not been claimed superior without benchmark evidence. GPU execution, universal model compatibility, and cloud infrastructure are not implemented.
 
 ## Future development
 
-Future work may include KV-cache management, broader architecture adapters, activation-aware budgeting, stronger workloads, and evidence-based policy tuning. These are outside version 0.1.0.
+Future work may include broader architecture adapters, activation-aware budgeting, stronger workloads, and evidence-based policy tuning.
 
 See [RELEASE_NOTES.md](RELEASE_NOTES.md) and [LICENSE](LICENSE).

@@ -28,7 +28,7 @@ MemFlow stores tensors individually in safetensors files and keeps a persistent
 JSON index. `MemoryManager` tracks resident references and a logical byte
 budget. `LayerExecutor` supports sequential Linear/activation models, while
 `GPT2Adapter` implements GPT-2-specific embeddings, blocks, normalization, tied
-LM head, and greedy generation. Its cache budget covers managed parameters only;
+LM head, greedy generation, and optional CPU sampling. Its cache budget covers managed parameters only;
 activations, runtime allocations, and KV state are separate.
 
 Advantages:
@@ -41,7 +41,7 @@ Advantages:
 Limitations:
 
 - CPU-only in this release and GPT-2 is the only real Transformer adapter.
-- Generation recomputes context and does not retain a KV cache.
+- Generation recomputes context by default; optional block-based KV reuse has separate RAM and disk costs.
 - Per-tensor files and Python scheduling add overhead.
 - Logical bytes read do not prove physical SSD reads because OS/filesystem
   caching may intervene.
