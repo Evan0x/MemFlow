@@ -20,6 +20,7 @@ from .quantization import QuantizationManager, QuantizedTensor
 from .config import EngineConfig, PROFILES
 from .engine import MemFlowEngine, EngineEvent
 from .session import InferenceSession
+from .batching import ContinuousBatchingEngine
 from .accounting import SharedMemoryAccounting, ManagedMemorySnapshot
 from .request_manager import InferenceRequest, RequestManager, RequestQueue, RequestState
 
@@ -62,4 +63,5 @@ __all__ = [
     "EngineConfig", "PROFILES", "MemFlowEngine", "EngineEvent",
     "SharedMemoryAccounting", "ManagedMemorySnapshot",
     "InferenceRequest", "RequestManager", "RequestQueue", "RequestState", "InferenceSession",
+    "ContinuousBatchingEngine",
 ]

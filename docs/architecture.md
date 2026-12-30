@@ -49,9 +49,10 @@ sequenceDiagram
     API-->>Client: 202 + request ID
     Queue->>Manager: FIFO dequeue
     Manager->>Engine: Reuse model and create isolated session
-    loop Round robin across admitted sessions
-        Manager->>Engine: Prefill or decode one session step
-        Engine-->>Manager: Token, metrics, or cancellation
+    loop Iterations across admitted sessions
+        Manager->>Engine: Select prefill or decode cohort
+        Engine->>Engine: One padded GPT-2 forward for selected rows
+        Engine-->>Manager: Row logits, tokens, metrics, cancellation
     end
     Manager-->>Client: WebSocket lifecycle and request events
 ```
@@ -61,7 +62,9 @@ It delegates execution to the existing `MemFlowEngine`, which continues to
 own the GPT-2 adapter, memory manager, scheduler, prefetcher, quantization,
 and device selection. Each active session owns its KV cache, token position,
 and sampler. Queue capacity counts waiting requests; the active limit is
-configured separately. The shared engine serializes forward passes.
+configured separately. `ContinuousBatchingEngine` forms prefill and decode
+cohorts and invokes padded forwards. The shared engine serializes whole
+batch forwards. See [continuous_batching.md](continuous_batching.md).
 
 Admission checks model context plus an estimated request footprint: projected
 KV history when KV caching is enabled, otherwise a conservative one-layer

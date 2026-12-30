@@ -1,9 +1,9 @@
 # Cooperative inference sessions
 
-Phase 26 adds multiple active GPT-2 generations within one API process. The
+Phase 26 added multiple active GPT-2 generations within one API process. The
 bounded request queue still admits requests in FIFO order. One worker admits
 up to `MEMFLOW_MAX_CONCURRENT_SESSIONS` compatible requests (default 2), then
-rotates between them after a whole prefill or decode step. A later request
+schedules prefill and decode iterations. A later request
 with a different model or runtime configuration waits until current sessions
 finish. `MEMFLOW_MAX_QUEUE_CAPACITY` (default 16) applies only to waiting
 requests. The two limits are independent.
@@ -29,9 +29,12 @@ and (when enabled) a separate disk-backed KV cache. Prefill computes the
 prompt once; subsequent decode steps use the prior token and that session's
 KV history. Without KV caching, each step recomputes full context. The
 adapter's weights, eviction policy, predictive scheduler, and prefetcher are
-shared. `MemFlowEngine` serializes forward passes with a lock, so active
-sessions are interleaved, not computed in parallel. The legacy
+shared. `MemFlowEngine` serializes forward passes with a lock. The legacy
 `generate_ids` and `/api/inference/start` paths remain single-request paths.
+
+Phase 27 adds padded GPT-2 batch forwards for compatible requests. The
+original single-row path remains the sequential comparison mode. See
+[continuous_batching.md](continuous_batching.md) for batching and metrics.
 
 The memory manager counts resident KV blocks across attached session caches
 plus resident weights and prefetch reservations against one managed budget.

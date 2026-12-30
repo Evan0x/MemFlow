@@ -246,6 +246,108 @@ class GPT2Adapter:
             self.memory_manager.release(self._ids["lm_head.weight"])
             return logits
 
+    def forward_batch(self, input_ids: torch.Tensor, attention_mask: torch.Tensor,
+                      position_ids: torch.Tensor, kv_caches: Sequence[Optional[KVCacheManager]],
+                      valid_lengths: Sequence[int]) -> torch.Tensor:
+        """One GPT-2 forward for padded rows; return only each row's last logits."""
+        batch, query_length = input_ids.shape
+        if (batch < 1 or len(kv_caches) != batch or len(valid_lengths) != batch or
+                position_ids.shape != input_ids.shape or attention_mask.ndim != 2 or
+                any(length < 1 or length > query_length for length in valid_lengths)):
+            raise ValueError("invalid batched GPT-2 inputs")
+        input_ids = self.backend.materialize(input_ids)
+        attention_mask = self.backend.materialize(attention_mask)
+        position_ids = self.backend.materialize(position_ids)
+        past_lengths = [cache.sequence_length if cache is not None else 0 for cache in kv_caches]
+        if attention_mask.shape != (batch, max(past_lengths) + query_length):
+            # Decode rows may have different histories; the caller pads to
+            # the longest history plus query length.
+            if attention_mask.shape != (batch, max(past + length for past, length in zip(past_lengths, valid_lengths))):
+                raise ValueError("attention mask must match the padded KV context")
+        return self.backend.run("GPT-2 batched forward", self._forward_batch,
+                                input_ids, attention_mask, position_ids,
+                                kv_caches, tuple(valid_lengths), tuple(past_lengths))
+
+    def _forward_batch(self, input_ids, attention_mask, position_ids, kv_caches,
+                       valid_lengths, past_lengths):
+        batch, query_length = input_ids.shape
+        with torch.inference_mode():
+            hidden = F.embedding(input_ids, self._tensor("transformer.wte.weight"))
+            self.memory_manager.release(self._ids["transformer.wte.weight"])
+            hidden = hidden + F.embedding(position_ids, self._tensor("transformer.wpe.weight"))
+            self.memory_manager.release(self._ids["transformer.wpe.weight"])
+            for i in range(self._blocks):
+                loading_started = time.perf_counter()
+                if hasattr(self.memory_manager.policy, "set_execution_position"):
+                    self.memory_manager.policy.set_execution_position(i)
+                prefix = f"transformer.h.{i}"
+                keys = [f"{prefix}.{suffix}" for suffix in (
+                    "ln_1.weight", "ln_1.bias", "attn.c_attn.weight", "attn.c_attn.bias",
+                    "attn.c_proj.weight", "attn.c_proj.bias", "ln_2.weight", "ln_2.bias",
+                    "mlp.c_fc.weight", "mlp.c_fc.bias", "mlp.c_proj.weight", "mlp.c_proj.bias")]
+                for key in keys:
+                    self.scheduler.wait(self._ids[key])
+                p = {}
+                with ExitStack() as pins:
+                    pins.callback(self._release, keys)
+                    try:
+                        for key in keys:
+                            stored = pins.enter_context(self.memory_manager.pin(self._ids[key]))
+                            p[key] = self._tensor(key, stored)
+                        self.backend.synchronize()
+                        loading_seconds = time.perf_counter() - loading_started
+                        self.scheduler.prepare(i + 3)
+                        compute_started = time.perf_counter()
+                        norm = F.layer_norm(hidden, (self.config.n_embd,), p[keys[0]], p[keys[1]], self.config.layer_norm_epsilon)
+                        qkv = F.linear(norm, p[keys[2]].T, p[keys[3]]).split(self.config.n_embd, dim=-1)
+                        q, k, v = [x.view(batch, query_length, self.config.n_head, -1).transpose(1, 2) for x in qkv]
+                        if any(past_lengths):
+                            max_context = max(past + length for past, length in zip(past_lengths, valid_lengths))
+                            all_keys, all_values = [], []
+                            for row, cache in enumerate(kv_caches):
+                                length, past = valid_lengths[row], past_lengths[row]
+                                row_k, row_v = k[row:row + 1, :, :length], v[row:row + 1, :, :length]
+                                if cache is not None and past:
+                                    old_k, old_v = cache.get(i, 0, past)
+                                    row_k = torch.cat((old_k.to(input_ids.device), row_k), dim=2)
+                                    row_v = torch.cat((old_v.to(input_ids.device), row_v), dim=2)
+                                padding = max_context - row_k.shape[2]
+                                all_keys.append(F.pad(row_k, (0, 0, 0, padding)))
+                                all_values.append(F.pad(row_v, (0, 0, 0, padding)))
+                            k_all, v_all = torch.cat(all_keys, dim=0), torch.cat(all_values, dim=0)
+                        else:
+                            k_all, v_all = k, v
+                        for row, cache in enumerate(kv_caches):
+                            if cache is not None:
+                                cache.append(i, k[row:row + 1, :, :valid_lengths[row]],
+                                             v[row:row + 1, :, :valid_lengths[row]])
+                        context_length = k_all.shape[2]
+                        scores = (q @ k_all.transpose(-2, -1)) / (q.size(-1) ** 0.5)
+                        causal = torch.arange(context_length, device=input_ids.device)[None, None, None, :] > position_ids[:, None, :, None]
+                        scores = scores.masked_fill(causal, torch.finfo(scores.dtype).min)
+                        scores = scores.masked_fill(attention_mask[:, None, None, :context_length] == 0,
+                                                    torch.finfo(scores.dtype).min)
+                        attn = torch.softmax(scores, dim=-1) @ v_all
+                        attn = attn.transpose(1, 2).contiguous().view(batch, query_length, self.config.n_embd)
+                        hidden = hidden + F.linear(attn, p[keys[4]].T, p[keys[5]])
+                        norm = F.layer_norm(hidden, (self.config.n_embd,), p[keys[6]], p[keys[7]], self.config.layer_norm_epsilon)
+                        mlp = F.gelu(F.linear(norm, p[keys[8]].T, p[keys[9]]), approximate="tanh")
+                        hidden = hidden + F.linear(mlp, p[keys[10]].T, p[keys[11]])
+                        self.backend.synchronize()
+                        compute_seconds = time.perf_counter() - compute_started
+                    finally:
+                        p.clear()
+                        stored = None
+                self.scheduler.revise(i, compute_seconds, loading_seconds)
+                self.scheduler.evict_expired(i + 3)
+            final = F.layer_norm(hidden, (self.config.n_embd,), self._tensor("transformer.ln_f.weight"),
+                                 self._tensor("transformer.ln_f.bias"), self.config.layer_norm_epsilon)
+            self._release(["transformer.ln_f.weight", "transformer.ln_f.bias"])
+            final_last = torch.stack([final[row, length - 1] for row, length in enumerate(valid_lengths)], dim=0).unsqueeze(1)
+            logits = F.linear(final_last, self._tensor("lm_head.weight"))
+            self.memory_manager.release(self._ids["lm_head.weight"])
+            return logits
+
     def close(self) -> None:
         self._prefetcher.close()
 

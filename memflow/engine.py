@@ -280,20 +280,21 @@ class MemFlowEngine:
                                 "mps_driver_allocated_bytes": device.driver_allocated_bytes}}
 
     def close(self):
-        with self._lock:
-            sessions = list(self._sessions.values())
-        for session in sessions:
-            session.stop_event.set()
-            session.close()
-        with self._lock:
-            if self._state in {"loading", "running"}:
-                raise RuntimeError("wait for model loading or generation to finish before closing the engine")
-            adapter = self._adapter
-            self._adapter = None
-            self._accounting = None
-            self._controller = None
-            self._tokenizer = None
-            self._state = "closed"
+        with self._execution_lock:
+            with self._lock:
+                sessions = list(self._sessions.values())
+            for session in sessions:
+                session.stop_event.set()
+                session.close()
+            with self._lock:
+                if self._state in {"loading", "running"}:
+                    raise RuntimeError("wait for model loading or generation to finish before closing the engine")
+                adapter = self._adapter
+                self._adapter = None
+                self._accounting = None
+                self._controller = None
+                self._tokenizer = None
+                self._state = "closed"
         if adapter is not None:
             adapter.close()
             if adapter.kv_cache is not None:

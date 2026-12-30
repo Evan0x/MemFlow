@@ -137,15 +137,20 @@ class RequestManager:
 
     def __init__(self, executor: Callable, *, max_queue_capacity: int = 16,
                  max_records: int = 512, on_event: Optional[Callable] = None,
-                 session_factory: Optional[Callable] = None, max_concurrent_sessions: int = 1):
+                 session_factory: Optional[Callable] = None, max_concurrent_sessions: int = 1,
+                 batch_mode: str = "continuous"):
         if max_concurrent_sessions < 1:
             raise ValueError("maximum concurrent sessions must be positive")
+        if batch_mode not in {"continuous", "static", "sequential"}:
+            raise ValueError("unknown batch mode")
         self.queue = RequestQueue(max_queue_capacity)
         self.executor = executor
         self.max_records = max(1, int(max_records))
         self.on_event = on_event
         self.session_factory = session_factory
         self.max_concurrent_sessions = max_concurrent_sessions
+        self.batch_mode = batch_mode
+        self.batch_engine = None
         self._lock = RLock()
         self._records: OrderedDict[str, InferenceRequest] = OrderedDict()
         self._active: Optional[InferenceRequest] = None
@@ -312,6 +317,7 @@ class RequestManager:
                     "queued_count": len(queued), "active_count": len(active_sessions) if self.session_factory else int(active is not None),
                     "completed_count": completed_count,
                     "max_concurrent_sessions": self.max_concurrent_sessions,
+                    "batching": self.batch_engine.snapshot() if self.batch_engine is not None else None,
                     "active": active, "active_sessions": active_sessions,
                     "queued": queued, "requests": items}
 
@@ -326,10 +332,12 @@ class RequestManager:
             return self.busy or self.queue.qsize() > 0
 
     def _work_cooperative(self):
-        """One worker interleaves whole prefill/decode steps, never parallel forwards."""
+        """One worker schedules whole prefill/decode steps or padded batches."""
         ready = deque()
+        cohort_started = False
         while True:
             if not ready:
+                cohort_started = False
                 request = self.queue.get()
                 if request is None:
                     return
@@ -351,7 +359,8 @@ class RequestManager:
                     self._transition(request, RequestState.CANCELLED if request.cancel_event.is_set() else RequestState.FAILED,
                                      message=str(exc))
                     continue
-            while len(ready) < self.max_concurrent_sessions:
+            while (len(ready) < self.max_concurrent_sessions and
+                   not (self.batch_mode == "static" and cohort_started)):
                 pending = self.queue.snapshot()
                 if not pending:
                     break
@@ -361,6 +370,9 @@ class RequestManager:
                         next_request.generation_parameters.get("runtime") != first.generation_parameters.get("runtime")):
                     break
                 limit = int(first.generation_parameters["runtime"]["budget_bytes"])
+                if self.batch_engine is not None:
+                    manager = self.batch_engine.engine.adapter.memory_manager
+                    limit = min(limit, manager.budget_bytes - manager.reserved_bytes)
                 committed = sum(item.estimated_memory_bytes or 0 for item, _ in ready)
                 if committed + (next_request.estimated_memory_bytes or 0) > limit:
                     break
@@ -384,6 +396,10 @@ class RequestManager:
                         self._active_sessions.pop(request.request_id, None)
                     self._transition(request, RequestState.CANCELLED if request.cancel_event.is_set() else RequestState.FAILED,
                                      message=str(exc))
+            if self.batch_engine is not None:
+                self._run_batched_iteration(ready)
+                cohort_started = True
+                continue
             request, session = ready.popleft()
             terminal_state = None
             try:
@@ -423,6 +439,73 @@ class RequestManager:
                             self._active_sessions.pop(request.request_id, None)
                             self._prune_locked()
                     self._notify(request, "session_released")
+
+    def _finish_batched_session(self, request, session, terminal_state):
+        try:
+            self.update_session(request.request_id, session.snapshot())
+            session.close()
+        except Exception as exc:
+            with self._lock:
+                request.error = f"session cleanup failed: {exc}"
+            terminal_state = RequestState.FAILED
+        finally:
+            self._transition(request, terminal_state, message=request.error)
+            with self._lock:
+                self._active_sessions.pop(request.request_id, None)
+                self._prune_locked()
+        self._notify(request, "session_released")
+
+    def _run_batched_iteration(self, ready):
+        batcher = self.batch_engine
+        try:
+            phase, selected = batcher.select(list(ready))
+        except Exception as exc:
+            request, session = ready.popleft()
+            with self._lock:
+                request.error = str(exc)
+            session.state = "Failed"
+            self._finish_batched_session(request, session, RequestState.FAILED)
+            return
+        if not selected:
+            request, session = ready.popleft()
+            with self._lock:
+                request.error = "no schedulable batch phase for active request"
+            session.state = "Failed"
+            self._finish_batched_session(request, session, RequestState.FAILED)
+            return
+        selected_ids = {request.request_id for request, _ in selected}
+        ready_items = [item for item in ready if item[0].request_id not in selected_ids]
+        ready.clear()
+        ready.extend(ready_items)
+        error = None
+        if phase != "cancel":
+            try:
+                if phase == "prefill":
+                    for request, _ in selected:
+                        self._transition(request, RequestState.PREFILLING)
+                batcher.run_iteration(phase, selected)
+            except Exception as exc:
+                error = str(exc)
+        for request, session in selected:
+            if error is not None:
+                with self._lock:
+                    request.error = error
+                session.state = "Failed"
+            if request.cancel_event.is_set():
+                terminal = RequestState.CANCELLED
+            elif error is not None:
+                terminal = RequestState.FAILED
+            elif session.state == "Failed":
+                with self._lock:
+                    request.error = session.error or "session execution failed"
+                terminal = RequestState.FAILED
+            elif session.done:
+                terminal = RequestState.COMPLETED
+            else:
+                self.update_session(request.request_id, session.snapshot())
+                ready.append((request, session))
+                continue
+            self._finish_batched_session(request, session, terminal)
 
     def close(self, wait: bool = True):
         with self._lock:

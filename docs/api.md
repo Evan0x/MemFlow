@@ -1,8 +1,8 @@
 # MemFlow API
 
 The inference worker now uses `MemFlowEngine`. `GET /api/engine` returns its
-validated configuration, execution state, shared managed memory snapshot, and
-performance counters when a session is active. Values unavailable before model
+validated configuration, execution state, shared managed memory snapshot,
+batching snapshot, and performance counters when a session is active. Values unavailable before model
 initialization are `null`. `/api/config/capabilities` exposes optimization
 profiles, independent scheduler lookahead, feature switches, and dynamic budget
 limits. Resident weights, KV blocks, and in-flight reservations share one
@@ -52,7 +52,7 @@ Endpoints:
 - `POST /api/requests` — enqueue a generation request for FIFO execution and
   return its request ID and initial lifecycle record (HTTP 202).
 - `GET /api/requests` — request queue counts, active sessions, pending FIFO
-  order, and a bounded history of request states and metrics.
+  order, measured batching counters, and bounded request history.
 - `GET /api/requests/{request_id}` — retrieve one request lifecycle record.
 - `POST /api/requests/{request_id}/cancel` — cancel a queued request
   immediately or signal cooperative cancellation to that active session.
@@ -94,9 +94,17 @@ Shared weight bytes must not be summed across sessions. `/api/metrics` and
 `request_session_updated` events carry observed metrics after each step.
 Set `MEMFLOW_MAX_CONCURRENT_SESSIONS` before startup (default: 2).
 
+`MEMFLOW_BATCH_MODE` selects `continuous` (default), `static`, or
+`sequential`. `MEMFLOW_MAX_BATCH_SIZE` defaults to 2, and
+`MEMFLOW_BATCH_TOKEN_BUDGET` defaults to 2048 padded context slots.
+`GET /api/requests` reports batch iterations and actual batched forwards;
+`/api/metrics` and `/ws/metrics` expose utilization, aggregate throughput,
+and scheduling overhead. `batch_iteration` events include phase, request IDs,
+row count, and duration. See [continuous_batching.md](continuous_batching.md).
+
 The existing `/api/inference/start` and `/api/inference/stop` endpoints remain
 supported and retain their single-session response contract. The queue
-interleaves compatible sessions on one worker. Whole forward passes are
+batches compatible sessions on one worker. Whole forward passes are
 serialized, and legacy inference is rejected while queue work is pending. This is not a
 multi-process or multi-worker serving system. See [concurrency.md](concurrency.md).
 

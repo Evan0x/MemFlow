@@ -92,6 +92,7 @@ class RequestListResponse(BaseModel):
     active_count: int
     completed_count: int
     max_concurrent_sessions: int = 1
+    batching: Optional[Dict[str, Any]] = None
     active: Optional[Dict[str, Any]] = None
     active_sessions: List[Dict[str, Any]] = []
     queued: List[Dict[str, Any]] = []

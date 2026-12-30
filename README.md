@@ -81,8 +81,9 @@ reports request lifecycle and timing at `GET /api/requests` and
 live queue and per-request timing metrics. Set `MEMFLOW_MAX_QUEUE_CAPACITY`
 before starting the API (default: 16 waiting requests) and
 `MEMFLOW_MAX_CONCURRENT_SESSIONS` (default: 2). Compatible requests share one
-loaded model and take turns at prefill and decoding. Forward passes are
-serialized; this is process-local cooperative serving. Admission estimates
+loaded model and can run an actual padded GPT-2 forward for several requests
+in one prefill or decode iteration. Forward passes remain serialized within
+the process. Admission estimates
 context and a request workspace or projected KV footprint against configured
 capacity.
 These estimates are conservative planning signals and do not cap total RSS,
@@ -90,6 +91,7 @@ activations, tokenizer allocations, or runtime overhead.
 
 See [docs/api.md](docs/api.md) for request schemas, event names, and limits,
 [docs/concurrency.md](docs/concurrency.md) for session scheduling,
+[docs/continuous_batching.md](docs/continuous_batching.md) for batching modes and metrics,
 and [docs/release_notes_v0.3.0.md](docs/release_notes_v0.3.0.md) for this
 release's changes.
 

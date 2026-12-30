@@ -19,7 +19,8 @@ class InferenceSession:
                  top_p: float = 1.0, seed: Optional[int] = None,
                  session_id: Optional[str] = None, stop_event: Optional[Event] = None,
                  on_token: Optional[Callable] = None):
-        engine._validate_context(input_ids, max_new_tokens)
+        if not isinstance(input_ids, torch.Tensor) or input_ids.ndim != 2 or input_ids.shape[1] < 1:
+            raise ValueError("input_ids must be a non-empty [batch, sequence] tensor")
         if input_ids.shape[0] != 1:
             raise ValueError("concurrent sessions currently require batch size one")
         if temperature <= 0 or top_k < 0 or not 0 < top_p <= 1 or seed is not None and seed < 0:
@@ -32,19 +33,29 @@ class InferenceSession:
         self.temperature, self.top_k, self.top_p = temperature, top_k, top_p
         self.sample = temperature != 1.0 or top_k > 0 or top_p < 1.0 or seed is not None
         self.generator = torch.Generator(device="cpu").manual_seed(seed if seed is not None else secrets.randbits(63))
+        if attention_mask is not None:
+            if attention_mask.shape != input_ids.shape or not torch.all((attention_mask == 0) | (attention_mask == 1)):
+                raise ValueError("attention_mask must contain one 0/1 value per input token")
+            valid = input_ids[0][attention_mask[0].bool()]
+            if valid.numel() == 0:
+                raise ValueError("attention_mask must retain at least one token")
+            input_ids = valid.unsqueeze(0)
+            attention_mask = torch.ones_like(input_ids)
+        engine._validate_context(input_ids, max_new_tokens)
         self.input_ids = input_ids.detach().clone()
         self.attention_mask = attention_mask.detach().clone() if attention_mask is not None else None
         self.result = None
         self._logits = None
         self._last_token = None
         self.generated_tokens = 0
-        self.token_position = int(input_ids.shape[1])
+        self.token_position = int(self.input_ids.shape[1])
         self.peak_kv_resident_bytes = 0
         self.created_at = time.time()
         self.started_at = None
         self.first_token_at = None
         self.completed_at = None
         self.state = "Admitted"
+        self.error = None
         self._lock = RLock()
         self._closed = False
         self.kv_cache = None
@@ -59,34 +70,73 @@ class InferenceSession:
         return self.state in {"Completed", "Cancelled", "Failed"}
 
     def prefill(self):
-        with self._lock, self.engine._execution_lock:
-            if self.state != "Admitted" or self.stop_event.is_set():
+        with self.engine._execution_lock:
+            prepared = self.begin_prefill()
+            if prepared is None:
                 return
+            inputs, mask = prepared
+            logits = self.engine.adapter.forward(inputs, mask, kv_cache=self.kv_cache)
+            self.finish_prefill(logits[:, -1:, :])
+
+    def begin_prefill(self):
+        with self.engine._execution_lock, self._lock:
+            if self.state != "Admitted" or self.stop_event.is_set():
+                return None
             self.state = "Prefilling"
             self.started_at = time.time()
             adapter = self.engine.adapter
             self.result = adapter.backend.materialize(self.input_ids)
-            mask = adapter.backend.materialize(self.attention_mask) if self.attention_mask is not None else None
-            self.attention_mask = mask
-            self._logits = adapter.forward(self.result, mask, kv_cache=self.kv_cache)[:, -1:, :]
+            self.attention_mask = (adapter.backend.materialize(self.attention_mask)
+                                   if self.attention_mask is not None else None)
+            return self.result, self.attention_mask
+
+    def finish_prefill(self, logits):
+        with self.engine._execution_lock, self._lock:
+            if self.state != "Prefilling":
+                raise RuntimeError("session is not prefilling")
+            self._logits = logits.detach().clone()
             self._observe_kv()
             self.state = "Decoding"
 
+    @property
+    def has_pending_logits(self):
+        with self._lock:
+            return self._logits is not None
+
+    def decode_inputs(self):
+        with self.engine._execution_lock, self._lock:
+            if self.state != "Decoding" or self.stop_event.is_set():
+                return None
+            if self._logits is not None:
+                return None
+            current = self._last_token if self.kv_cache is not None else self.result
+            mask = self.attention_mask
+            if self.kv_cache is not None and mask is None:
+                mask = torch.ones_like(self.result, dtype=torch.long)
+            return current, mask
+
     def decode_step(self):
-        with self._lock, self.engine._execution_lock:
+        with self.engine._execution_lock:
             if self.stop_event.is_set() or self.done:
                 return None
             if self.state != "Decoding":
                 raise RuntimeError("prefill the session before decoding")
-            adapter = self.engine.adapter
             if self._logits is None:
-                current = self._last_token if self.kv_cache is not None else self.result
-                mask = self.attention_mask
-                if self.kv_cache is not None and mask is None:
-                    mask = torch.ones_like(self.result, dtype=torch.long)
-                self._logits = adapter.forward(current, mask, kv_cache=self.kv_cache)[:, -1:, :]
-                self._observe_kv()
-            next_token = adapter.sample_next(self._logits, self.temperature, self.top_k,
+                prepared = self.decode_inputs()
+                if prepared is None:
+                    return None
+                current, mask = prepared
+                logits = self.engine.adapter.forward(current, mask, kv_cache=self.kv_cache)
+                return self.consume_logits(logits[:, -1:, :])
+            return self.consume_logits(self._logits)
+
+    def consume_logits(self, logits):
+        with self.engine._execution_lock, self._lock:
+            if self.stop_event.is_set() or self.done:
+                return None
+            adapter = self.engine.adapter
+            self._observe_kv()
+            next_token = adapter.sample_next(logits, self.temperature, self.top_k,
                                              self.top_p, self.generator, self.sample)
             self._logits = None
             self._last_token = next_token
@@ -120,6 +170,7 @@ class InferenceSession:
             kv = self.kv_cache
             adapter = self.engine.adapter
             return {"session_id": self.session_id, "state": self.state,
+                    "error": self.error,
                     "generated_tokens": self.generated_tokens,
                     "token_position": self.token_position,
                     "execution_seconds": max(0.0, end - started) if started else None,
@@ -133,7 +184,7 @@ class InferenceSession:
                     "shared_weight_bytes": adapter.memory_manager.managed_bytes if adapter else None}
 
     def close(self):
-        with self._lock:
+        with self.engine._execution_lock, self._lock:
             if self._closed:
                 return
             self._closed = True

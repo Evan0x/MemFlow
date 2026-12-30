@@ -16,6 +16,7 @@ import psutil
 from ..device import DeviceBackend, mps_available
 from ..config import EngineConfig, PROFILES
 from ..engine import MemFlowEngine
+from ..batching import ContinuousBatchingEngine
 from ..request_manager import InferenceRequest, RequestManager
 
 from .models import available_models
@@ -50,6 +51,7 @@ class _State:
         self.request_manager = None
         self.request_engine = None
         self.request_engine_identity = None
+        self.batching_engine = None
 
 
 def _now():
@@ -95,7 +97,7 @@ def create_app(max_queue_capacity=None):
             state.events.append({"id": state.next_event_id, "timestamp": _now(), "event": event,
                                  "session_id": session_id or state.session_id, **details})
             if (event.startswith("request_") or event.startswith("engine_") or
-                    event in {"token_generated", "model_loading", "inference_loaded", "completed",
+                    event in {"batch_iteration", "token_generated", "model_loading", "inference_loaded", "completed",
                               "cancelled", "error", "inference_started", "inference_stop_requested"}):
                 for loop, signal in tuple(state.subscribers):
                     try:
@@ -120,6 +122,7 @@ def create_app(max_queue_capacity=None):
             engine = state.engine
             rss = psutil.Process().memory_info().rss
             manager = getattr(adapter, "memory_manager", None)
+            batching = state.batching_engine.snapshot() if state.batching_engine else None
             kv_caches = manager.kv_caches if manager else ()
             mps = DeviceBackend("mps").memory() if mps_available() else None
             accounting = engine.memory_snapshot() if engine else None
@@ -158,6 +161,12 @@ def create_app(max_queue_capacity=None):
                 "kv_resident": _metric(sum(cache.resident_bytes for cache in kv_caches) if kv_caches else None, "bytes", bool(kv_caches), "KV cache disabled" if not kv_caches else None),
                 "kv_offloaded": _metric(sum(cache.offloaded_bytes for cache in kv_caches) if kv_caches else None, "bytes", bool(kv_caches), "KV cache disabled" if not kv_caches else None),
                 "active_request_sessions": _metric(state.request_manager.list(limit=1)["active_count"], "count"),
+                "batch_query_utilization": _metric(batching["query_utilization"] if batching else None, "ratio", bool(batching and batching["query_utilization"] is not None), "no batch iterations" if batching else "batch engine not loaded"),
+                "batch_context_utilization": _metric(batching["context_utilization"] if batching else None, "ratio", bool(batching and batching["context_utilization"] is not None), "no batch iterations" if batching else "batch engine not loaded"),
+                "batch_aggregate_throughput": _metric(batching["aggregate_tokens_per_second"] if batching else None, "tokens/second", bool(batching and batching["aggregate_tokens_per_second"] is not None), "no batch iterations" if batching else "batch engine not loaded"),
+                "batch_scheduling_overhead": _metric(batching["scheduling_overhead_seconds"] if batching else None, "seconds", bool(batching), "batch engine not loaded" if not batching else None),
+                "batched_forward_calls": _metric(batching["batched_forward_calls"] if batching else None, "count", bool(batching), "batch engine not loaded" if not batching else None),
+                "batch_peak_size": _metric(batching["peak_batch_size"] if batching else None, "requests", bool(batching), "batch engine not loaded" if not batching else None),
             }
             metrics["managed_committed"] = _metric(accounting["committed_bytes"] if accounting else None, "bytes", bool(accounting), "inference not active" if not accounting else None)
             return TelemetryResponse(timestamp=_now(), session_id=state.session_id, metrics=metrics,
@@ -349,6 +358,8 @@ def create_app(max_queue_capacity=None):
                 with state.lock:
                     state.request_engine = None
                     state.request_engine_identity = None
+                    state.batching_engine = None
+                    state.request_manager.batch_engine = None
                     if state.engine is old_engine:
                         state.engine = None
                         state.adapter = None
@@ -372,6 +383,14 @@ def create_app(max_queue_capacity=None):
                     state.adapter = engine.adapter
                     state.metrics = {}
                     state.session = None
+                    state.batching_engine = ContinuousBatchingEngine(
+                        engine, mode=batch_mode, max_batch_size=max_batch_size,
+                        token_budget=batch_token_budget,
+                        on_event=lambda details: emit("batch_iteration", request_ids=details["request_ids"],
+                                                      phase=details["phase"], batch_size=details["batch_size"],
+                                                      generated_tokens=details["generated_tokens"],
+                                                      duration_seconds=details["duration_seconds"]))
+                    state.request_manager.batch_engine = state.batching_engine
             tokenizer = engine._tokenizer
             generated_ids = []
             previous_text = ""
@@ -417,6 +436,8 @@ def create_app(max_queue_capacity=None):
                 request_engine = state.request_engine
                 state.request_engine = None
                 state.request_engine_identity = None
+                state.batching_engine = None
+                state.request_manager.batch_engine = None
                 if state.engine is request_engine and request_engine is not None:
                     state.engine = None
                     state.adapter = None
@@ -434,11 +455,21 @@ def create_app(max_queue_capacity=None):
         max_sessions = max(1, int(os.environ.get("MEMFLOW_MAX_CONCURRENT_SESSIONS", "2")))
     except ValueError:
         max_sessions = 2
+    batch_mode = os.environ.get("MEMFLOW_BATCH_MODE", "continuous").lower()
+    if batch_mode not in {"continuous", "static", "sequential"}:
+        raise ValueError("MEMFLOW_BATCH_MODE must be continuous, static, or sequential")
+    try:
+        max_batch_size = max(1, int(os.environ.get("MEMFLOW_MAX_BATCH_SIZE", "2")))
+        batch_token_budget = max(1, int(os.environ.get("MEMFLOW_BATCH_TOKEN_BUDGET", "2048")))
+    except ValueError as exc:
+        raise ValueError("batch size and token budget must be positive integers") from exc
+    if batch_mode == "sequential":
+        max_sessions = 1
     state.request_manager = RequestManager(lambda request, manager: None,
                                            session_factory=create_queued_session,
                                            max_concurrent_sessions=max_sessions,
                                            max_queue_capacity=max(1, capacity),
-                                           on_event=request_event)
+                                           on_event=request_event, batch_mode=batch_mode)
 
     def tokenize_for_request(model_path, prompt):
         from transformers import AutoTokenizer
@@ -449,6 +480,8 @@ def create_app(max_queue_capacity=None):
         import json
         model_config = json.loads((model_path / "config.json").read_text())
         sequence = len(request.input_tokens) + int(request.generation_parameters["max_new_tokens"])
+        if sequence > batch_token_budget:
+            return None, f"request context ({sequence} tokens) exceeds batch token budget ({batch_token_budget})"
         if sequence > int(descriptor["context_length"]):
             return None, f"prompt plus requested tokens exceed the checkpoint context length ({descriptor['context_length']})"
         layers = int(model_config.get("n_layer", 12))
@@ -636,6 +669,7 @@ def create_app(max_queue_capacity=None):
     async def engine_state():
         with state.lock:
             engine = state.engine
+            batching = state.batching_engine
             snapshot = state.last_engine_snapshot or {}
             session_id = state.session_id
             fallback_config = {key: value for key, value in state.config.items()
@@ -644,6 +678,7 @@ def create_app(max_queue_capacity=None):
                 "configuration": engine.configuration() if engine else snapshot.get("configuration", fallback_config),
                 "execution": engine.execution_state() if engine else snapshot.get("execution"),
                 "memory": engine.memory_snapshot() if engine else snapshot.get("memory"),
+                "batching": batching.snapshot() if batching else None,
                 "metrics": engine.metrics_snapshot() if engine else snapshot.get("metrics")}
 
     @app.get("/api/benchmarks")

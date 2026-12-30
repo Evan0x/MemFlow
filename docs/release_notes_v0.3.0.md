@@ -1,4 +1,4 @@
-# MemFlow v0.3.0 — Request queue and cooperative sessions
+# MemFlow v0.3.0 — Request queue and continuous batching
 
 ## Added
 
@@ -17,16 +17,20 @@
   round-robin scheduling for compatible requests. One shared model and memory
   manager coordinate resident weights and per-session KV blocks. The active
   session limit defaults to 2.
+- Added `ContinuousBatchingEngine` with actual padded GPT-2 prefill and decode
+  forwards, dynamic admission, and static and sequential comparison modes.
+  Batch size, token budget, utilization, throughput, and scheduling counters
+  are available through the API and Console.
 
 ## Compatibility and limits
 
 - Existing `/api/inference/start` and `/api/inference/stop` endpoints remain
   available. The new queue delegates every generation to `MemFlowEngine` and
-  executes one forward pass at a time while interleaving active requests.
+  executes one forward at a time; that forward may contain several request rows.
 - Active cancellation is cooperative and releases session resources when the
   current prefill or decode step returns. Queueing is process-local; multiple API workers
   do not share queue state.
 - Admission estimates do not cap process RSS, activations, tokenizer memory,
   or runtime overhead and do not guarantee prevention of operating-system
   memory exhaustion.
-- No benchmark or throughput improvement is claimed for request queueing.
+- No benchmark or throughput improvement is claimed for queueing or batching.
