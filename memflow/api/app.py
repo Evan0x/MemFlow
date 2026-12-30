@@ -1,6 +1,7 @@
 """Local FastAPI API for MemFlow sessions and telemetry."""
 
 import asyncio
+import json
 import os
 import platform
 import time
@@ -13,7 +14,8 @@ from typing import Optional
 
 import psutil
 
-from .schemas import ConfigResponse, ConfigUpdate, InferenceStart, ModelsResponse, StatusResponse, SystemResponse, TelemetryResponse, Metric
+from .schemas import (ConfigCapabilitiesResponse, ConfigFieldCapability, ConfigResponse, ConfigUpdate,
+                      InferenceStart, ModelsResponse, StatusResponse, SystemResponse, TelemetryResponse, Metric)
 
 
 class _State:
@@ -138,14 +140,40 @@ def create_app():
 
     @app.get("/api/config", response_model=ConfigResponse)
     async def get_config():
-        return ConfigResponse(timestamp=_now(), config=dict(state.config))
+        with state.lock:
+            return ConfigResponse(timestamp=_now(), config=dict(state.config))
+
+    @app.get("/api/config/capabilities", response_model=ConfigCapabilitiesResponse)
+    async def config_capabilities():
+        def field(description, **kwargs):
+            return ConfigFieldCapability(editable=True, description=description, **kwargs)
+        unavailable = lambda description, reason: ConfigFieldCapability(
+            editable=False, description=description, reason=reason)
+        return ConfigCapabilitiesResponse(timestamp=_now(), fields={
+            "model": unavailable("Only GPT-2 small is available through this API.", "Model selection is fixed to GPT-2 small."),
+            "policy": field("Resident weight eviction: FIFO favors age; LRU recency; LFU frequency; Adaptive uses observed cost, frequency, urgency and size.", choices=["fifo", "lru", "lfu", "adaptive"]),
+            "budget_bytes": field("Managed weight-cache capacity in bytes. Activations, KV cache and runtime overhead are separate.", minimum=1),
+            "prefetch_depth": field("Zero disables prefetch and predictive scheduling. The GPT-2 adapter uses this value for both prefetch depth and scheduler lookahead.", minimum=0, maximum=12),
+            "kv_cache": field("Retains attention history for incremental generation. KV memory is additional to the weight-cache budget."),
+            "kv_block_size": field("Tokens per disk-backed KV block. Smaller blocks reduce transfer granularity but increase metadata and I/O operations.", minimum=1, maximum=1024),
+            "kv_budget_bytes": field("Optional RAM capacity for KV blocks. Null uses the weight-cache budget value as the KV limit; this is not a shared total-process budget.", minimum=1, nullable=True),
+            "quantization": field("Weight storage representation. FP16 and INT8 reduce storage size but may add conversion cost; GPT-2 INT8 keeps embeddings and normalization in FP16.", choices=["fp32", "fp16", "int8"]),
+            "telemetry_interval_seconds": field("WebSocket sampling interval in seconds.", minimum=0.1, maximum=60, requires_restart=False),
+            "scheduling_lookahead": unavailable("Independent scheduler lookahead.", "The GPT-2 adapter currently binds lookahead to prefetch depth."),
+            "dynamic_budget": unavailable("Automatic weight-cache budget adjustment.", "DynamicBudgetController is not wired into API inference sessions."),
+            "adaptive_coefficients": unavailable("Adaptive alpha, beta, gamma, delta and epsilon.", "The GPT-2 API constructs AdaptivePolicy with default coefficients; custom values are not passed through."),
+            "kv_policy": unavailable("KV-cache eviction policy.", "The GPT-2 adapter currently uses fixed LRU for KV blocks."),
+        })
 
     @app.post("/api/config", response_model=ConfigResponse)
     async def set_config(request: ConfigUpdate):
         with state.lock:
-            if state.status == "running":
+            if state.future is not None and not state.future.done():
                 raise HTTPException(409, "cannot change configuration during inference")
-            state.config.update(request.model_dump(exclude_none=True))
+            updates = request.model_dump(exclude_unset=True)
+            if any(value is None for key, value in updates.items() if key != "kv_budget_bytes"):
+                raise HTTPException(422, "null is only supported for kv_budget_bytes")
+            state.config.update(updates)
             return ConfigResponse(timestamp=_now(), config=dict(state.config))
 
     @app.get("/api/metrics", response_model=TelemetryResponse)
@@ -166,12 +194,31 @@ def create_app():
 
     @app.get("/api/benchmarks")
     async def benchmarks():
-        return {"timestamp": _now(), "available": False, "reason": "benchmark artifacts are not exposed through the API"}
+        root = Path(__file__).resolve().parents[2]
+        source = next((path for path in (root / "benchmark-results-after", root / "benchmark-results")
+                       if path.is_dir()), None)
+        if source is None:
+            return {"timestamp": _now(), "available": False, "reason": "No local benchmark results found", "results": []}
+        results, environment = [], None
+        for path in sorted(source.glob("budget-*/results.json")):
+            try:
+                data = json.loads(path.read_text())
+                if not isinstance(data.get("results"), list):
+                    continue
+                if environment is not None and data.get("environment") != environment:
+                    continue
+                environment = environment or data.get("environment")
+                results.extend(row for row in data["results"] if isinstance(row, dict))
+            except (OSError, ValueError, TypeError):
+                continue
+        return {"timestamp": _now(), "available": bool(results),
+                "reason": None if results else "No readable local benchmark results found",
+                "source": source.name, "environment": environment, "results": results}
 
     @app.post("/api/inference/start", response_model=StatusResponse)
     async def start(request: InferenceStart):
         with state.lock:
-            if state.status == "running":
+            if state.future is not None and not state.future.done():
                 raise HTTPException(409, "an inference session is already running")
             session_id = uuid.uuid4().hex; stop_event = Event()
             state.session_id, state.status, state.stop_event = session_id, "running", stop_event
