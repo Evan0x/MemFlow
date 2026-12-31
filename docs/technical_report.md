@@ -152,3 +152,27 @@ JSON/CSV output. The full 23-row dataset and charts are under
   workloads. RSS sampling can miss brief peaks.
 - `logical_bytes_read` is an application storage counter, not physical drive
   traffic; OS cache effects remain unknown.
+
+## v0.3.0 serving workload evaluation
+
+The Phase 34 load runner uses the production local request manager, isolated
+sessions, and continuous batching engine. The bounded run used one local GPT-2
+checkpoint on CPU, concurrency 1/2/4/8/16, 16 requests per repeat, two warm-ups,
+and two repeats. Its measured environment, exact cases, JSON/CSV exports, and
+charts are documented in [benchmark_report.md](benchmark_report.md) and stored
+under `benchmark-results-serving/`.
+
+Throughput rose from 20.0 tokens/s at concurrency 1 to 82.0 at concurrency 8,
+then measured 79.4 at concurrency 16. P50 end-to-end latency across those
+levels measured 897, 580, 426, 388, and 340 ms. The unique-prefix mode cases
+measured 19.8 tokens/s sequential, 52.5 static, and 52.5 continuous/FIFO;
+two repeats do not establish general superiority. Greedy output matched the
+local Transformers reference exactly. A manual request lifecycle check
+cancelled one active request while another completed and observed isolated
+session/token state plus zero active KV blocks and reservations after cleanup.
+
+Only one GPT-2 checkpoint and the paged KV allocator are available here. The
+v0.2.0 tag has no request manager or batching engine, and no matched external
+serving setup was available. Multi-model, alternate KV allocator, and external
+engine comparisons are therefore unmeasured. These CPU results are a local
+engineering sample, not a production inference performance claim.

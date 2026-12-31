@@ -88,3 +88,25 @@ request before model initialization. The manager retains a bounded request
 history for API and console observability.
 
 See [concurrency.md](concurrency.md) for memory coordination and limits.
+
+## Serving load benchmark (v0.3.0)
+
+`memflow benchmark --suite serving` submits locally tokenized GPT-2 requests
+through `RequestManager`, `InferenceSession`, and `ContinuousBatchingEngine`.
+It supports fixed queued bursts or an open-loop request arrival rate, prompt
+and generation lengths, repeated or unique prompts, concurrency levels 1, 2,
+4, 8, and 16, sequential/static/continuous modes, FIFO/shortest-job policy,
+and prefix-cache on/off. Each case runs warm-ups and repeated measurements.
+The emitted JSON retains each repeat and its exact configuration; CSV is a
+flattened companion. Charts show throughput by configured concurrency and
+latency by achieved request rate. The existing Console Benchmarks page reads
+the local serving artifact through the read-only benchmark endpoint.
+
+This release has one local GPT-2 checkpoint and one GPT-2 adapter. It cannot
+measure multi-model contention, compare paged KV against a non-paged allocator
+(the supported serving engine only has paged blocks), or provide an equivalent
+v0.2.0 request-serving comparison (that tag has no request manager or batching
+engine). No external baseline is included without a matched server, model,
+hardware, and workload. The local results are a bounded engineering sample,
+not a production-engine performance claim. See
+[benchmark_report.md](benchmark_report.md) for the measured run and limits.

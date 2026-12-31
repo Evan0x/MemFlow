@@ -308,3 +308,25 @@ GPT-2 is the only real Transformer architecture supported by the unified engine.
 Future work may include broader architecture adapters, activation-aware budgeting, stronger workloads, and evidence-based policy tuning.
 
 See [RELEASE_NOTES.md](RELEASE_NOTES.md) and [LICENSE](LICENSE).
+
+## Local serving load benchmark (v0.3.0)
+
+The `serving` suite uses the locally installed GPT-2 checkpoint and the same
+request manager and batching engine used by FastAPI. It does not call an
+external model API. For the recorded bounded run:
+
+```bash
+python -m memflow.cli benchmark --suite serving --model models/gpt2 \
+  --output-dir benchmark-results-serving --concurrency-levels 1,2,4,8,16 \
+  --requests 16 --prompt-tokens 32 --new-tokens 2 --warmups 2 --repeats 2 \
+  --timeout-seconds 180 --batch-token-budget 512
+```
+
+`--load-mode fixed` queues a bounded burst for each concurrency level. A
+2 requests/second controlled-arrival case is also included; use
+`--load-mode rate --arrival-rate N` to apply a rate to the concurrency sweep.
+The command writes `results.json`, `results.csv`, and two PNG charts. The local
+Console Benchmarks page reads these artifacts when the API is running. See
+[docs/benchmark_report.md](docs/benchmark_report.md) for measured findings and
+unsupported comparisons. Results are from one machine and checkpoint; they do
+not establish superiority over production serving systems.

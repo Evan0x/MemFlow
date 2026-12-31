@@ -37,3 +37,26 @@
   or runtime overhead and do not guarantee prevention of operating-system
   memory exhaustion.
 - No benchmark or throughput improvement is claimed for queueing or batching.
+
+## Phase 34 — Serving load benchmark and release evaluation
+
+- Added `memflow benchmark --suite serving`, a local workload generator using
+the existing request manager and batching engine. It supports fixed bursts,
+rate-controlled arrivals, prompt/generation sizes, repeated/unique prompts,
+concurrency 1/2/4/8/16, sequential/static/continuous modes, FIFO/shortest-job,
+and prefix-cache ablation.
+- Exports repeat-level JSON and CSV, environment/model configuration, request
+success/failure/cancellation and achieved concurrency, latency percentiles,
+TTFT, inter-token latency, queue wait, process RSS, managed bytes, KV pool
+utilization/fragmentation, and prefix reuse. It generates throughput/concurrency
+and latency/throughput charts. The existing Benchmarks page displays its rows.
+- Local greedy output was checked against Transformers reference inference.
+The actual measured run, release metadata, reproducibility command, and
+limitations are recorded in [docs/benchmark_report.md](benchmark_report.md).
+
+### Not evaluated
+
+This checkout has one local GPT-2 checkpoint. Multi-model workload comparison,
+non-paged KV comparison, and a v0.2.0 request-serving comparison are unavailable
+because the historical tag has no request manager or batching engine. No
+external serving baseline was run because a comparable local setup was absent.

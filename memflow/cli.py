@@ -13,6 +13,12 @@ def _profile(args):
 
 
 def _benchmark(args):
+    if args.suite == "serving":
+        from .serving_benchmark import run_serving_benchmarks
+        payload = run_serving_benchmarks(args)
+        measured = sum(row.get("status") == "measured" for row in payload["results"])
+        print(f"Wrote {measured} measured serving rows to {args.output_dir}")
+        return
     from .benchmark import _write_release, _write_results, run_benchmarks, run_release_benchmarks
     if args.suite == "release":
         _write_release(run_release_benchmarks(args), Path(args.output_dir))
@@ -97,10 +103,11 @@ def build_parser():
     comparison.add_argument("--output", help="optional path for measured JSON output")
     comparison.set_defaults(function=_compare_devices)
     benchmark = commands.add_parser("benchmark", help="run isolated performance benchmarks")
-    benchmark.add_argument("--suite", choices=["core", "release"], default="core",
-                           help="release measures the v0.1 tag, v0.2 engine, profiles and optimization ablations")
+    benchmark.add_argument("--suite", choices=["core", "release", "serving"], default="core",
+                           help="core microbenchmarks, release comparison, or local request-serving load")
     benchmark.add_argument("--output-dir", default="benchmark-results"); benchmark.add_argument("--model-size", choices=["tiny", "small", "base"], default="tiny")
     benchmark.add_argument("--budget-bytes", type=int, default=64 * 1024); benchmark.add_argument("--batch-size", type=int, default=8)
+    benchmark.add_argument("--serving-budget-bytes", type=int, default=1024 * 1024 * 1024)
     benchmark.add_argument("--warmups", type=int, default=2); benchmark.add_argument("--repeats", type=int, default=5)
     benchmark.add_argument("--prefetch-depth", type=int, default=2); benchmark.add_argument("--seed", type=int, default=1234)
     benchmark.add_argument("--historical-tag", default="v0.1.0")
@@ -109,6 +116,17 @@ def build_parser():
     benchmark.add_argument("--kv-lengths", type=int, nargs="+", default=[16, 32, 64])
     benchmark.add_argument("--kv-block-size", type=int, default=16)
     benchmark.add_argument("--include-mps", action="store_true")
+    benchmark.add_argument("--model", default="gpt2", help="local checkpoint path or models/<name>")
+    benchmark.add_argument("--concurrency-levels", default="1,2,4,8,16")
+    benchmark.add_argument("--include-16", action=argparse.BooleanOptionalAction, default=True)
+    benchmark.add_argument("--requests", type=int, default=16)
+    benchmark.add_argument("--arrival-rate", type=float, default=2.0)
+    benchmark.add_argument("--load-mode", choices=["fixed", "rate"], default="fixed")
+    benchmark.add_argument("--timeout-seconds", type=float, default=300.0)
+    benchmark.add_argument("--kv-budget-bytes", type=int, default=64 * 1024 * 1024)
+    benchmark.add_argument("--prefix-cache-bytes", type=int, default=16 * 1024 * 1024)
+    benchmark.add_argument("--batch-token-budget", type=int, default=2048)
+    benchmark.add_argument("--advanced-storage", action="store_true")
     benchmark.set_defaults(function=_benchmark)
     return parser
 

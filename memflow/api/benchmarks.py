@@ -57,7 +57,7 @@ def _read_dataset(directory, source):
 def benchmark_payload(root: Path, timestamp: float):
     """Prefer JSON over matching CSV; never execute a benchmark from this path."""
     datasets = []
-    for source in ("benchmark-results-after", "benchmark-results"):
+    for source in ("benchmark-results-after", "benchmark-results", "benchmark-results-serving"):
         base = root / source
         if not base.is_dir():
             continue
@@ -69,7 +69,7 @@ def benchmark_payload(root: Path, timestamp: float):
             dataset = _read_dataset(directory, source)
             if dataset is not None:
                 datasets.append(dataset)
-    preferred = next((source for source in ("benchmark-results-after", "benchmark-results")
+    preferred = next((source for source in ("benchmark-results-after", "benchmark-results", "benchmark-results-serving")
                       if any(dataset["source"] == source for dataset in datasets)), None)
     environment = next((dataset["environment"] for dataset in datasets
                         if dataset["source"] == preferred and dataset["environment"]), None)
