@@ -18,7 +18,7 @@ class InferenceSession:
                  attention_mask=None, temperature: float = 1.0, top_k: int = 0,
                  top_p: float = 1.0, seed: Optional[int] = None,
                  session_id: Optional[str] = None, stop_event: Optional[Event] = None,
-                 on_token: Optional[Callable] = None):
+                 on_token: Optional[Callable] = None, on_close: Optional[Callable] = None):
         if not isinstance(input_ids, torch.Tensor) or input_ids.ndim != 2 or input_ids.shape[1] < 1:
             raise ValueError("input_ids must be a non-empty [batch, sequence] tensor")
         if input_ids.shape[0] != 1:
@@ -29,6 +29,7 @@ class InferenceSession:
         self.session_id = session_id or uuid.uuid4().hex
         self.stop_event = stop_event or Event()
         self.on_token = on_token
+        self.on_close = on_close
         self.max_new_tokens = max_new_tokens
         self.temperature, self.top_k, self.top_p = temperature, top_k, top_p
         self.sample = temperature != 1.0 or top_k > 0 or top_p < 1.0 or seed is not None
@@ -256,3 +257,6 @@ class InferenceSession:
                         self.engine.adapter.memory_manager.detach_kv_cache(cache)
             finally:
                 self.engine._remove_session(self.session_id)
+                if self.on_close is not None:
+                    callback, self.on_close = self.on_close, None
+                    callback()

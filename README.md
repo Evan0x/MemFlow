@@ -92,6 +92,8 @@ activations, tokenizer allocations, or runtime overhead.
 The same local FastAPI process also exposes OpenAI-compatible `/v1/models` and
 `/v1/completions` routes for discovered GPT-2 checkpoints, including SSE streaming.
 Chat completions are disabled because these checkpoints have no chat template.
+Multiple local GPT-2 checkpoints load on demand and share a configurable managed
+memory quota; model engines, weights, KV pools, and prefix caches remain isolated.
 See [docs/api.md](docs/api.md) for request schemas, event names, and limits,
 [docs/concurrency.md](docs/concurrency.md) for session scheduling,
 [docs/continuous_batching.md](docs/continuous_batching.md) for batching modes and metrics,

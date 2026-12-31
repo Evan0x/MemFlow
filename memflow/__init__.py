@@ -29,6 +29,7 @@ from .request_scheduling import (RequestSchedulingPolicy, RequestSchedulingConte
                                  FIFORequestPolicy, ShortestEstimatedJobFirstPolicy,
                                  PriorityPolicy, FairAgingPolicy, AdaptiveRequestPolicy,
                                  make_request_policy)
+from .model_manager import ModelConfiguration, ModelRegistry, ModelManager, GlobalMemoryCoordinator
 
 __all__ = [
     "DeviceBackend",
@@ -76,4 +77,5 @@ __all__ = [
     "RequestSchedulingPolicy", "RequestSchedulingContext", "FIFORequestPolicy",
     "ShortestEstimatedJobFirstPolicy", "PriorityPolicy", "FairAgingPolicy",
     "AdaptiveRequestPolicy", "make_request_policy",
+    "ModelConfiguration", "ModelRegistry", "ModelManager", "GlobalMemoryCoordinator",
 ]

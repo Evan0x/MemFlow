@@ -138,6 +138,7 @@ class TelemetryResponse(BaseModel):
     kv_pool: Optional[Dict[str, Any]] = None
     prefix_cache: Optional[Dict[str, Any]] = None
     request_scheduling: Optional[Dict[str, Any]] = None
+    model_management: Optional[Dict[str, Any]] = None
 
 
 class SessionResponse(BaseModel):

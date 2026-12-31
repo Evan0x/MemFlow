@@ -158,7 +158,8 @@ class RequestManager:
                  session_factory: Optional[Callable] = None, max_concurrent_sessions: int = 1,
                  batch_mode: str = "continuous", scheduling_policy="fifo",
                  scheduling_coefficients=None, max_wait_seconds: float = 30.0,
-                 aging_seconds: float = 10.0, context_provider: Optional[Callable] = None):
+                 aging_seconds: float = 10.0, context_provider: Optional[Callable] = None,
+                 batch_engine_provider: Optional[Callable] = None):
         if max_concurrent_sessions < 1:
             raise ValueError("maximum concurrent sessions must be positive")
         if batch_mode not in {"continuous", "static", "sequential"}:
@@ -177,6 +178,7 @@ class RequestManager:
         self.max_wait_seconds = float(max_wait_seconds)
         self.aging_seconds = float(aging_seconds)
         self.context_provider = context_provider
+        self.batch_engine_provider = batch_engine_provider
         self.decisions = deque(maxlen=512)
         self.scheduling_overhead_seconds = 0.0
         self.preemptions = 0
@@ -489,18 +491,18 @@ class RequestManager:
                 pending = self.queue.snapshot()
                 if not pending:
                     break
-                first = ready[0][0]
-                compatible = [item for item in pending if item.model_id == first.model_id and
-                              item.generation_parameters.get("runtime") == first.generation_parameters.get("runtime")]
-                if not compatible:
-                    break
-                limit = int(first.generation_parameters["runtime"]["budget_bytes"])
-                if self.batch_engine is not None:
-                    manager = self.batch_engine.engine.adapter.memory_manager
-                    limit = min(limit, manager.budget_bytes - manager.reserved_bytes)
-                committed = sum(item.estimated_memory_bytes or 0 for item, _ in ready)
-                feasible = [item for item in compatible
-                            if committed + (item.estimated_memory_bytes or 0) <= limit]
+                def compatibility_key(item):
+                    return (item.model_id, tuple(sorted(item.generation_parameters.get("runtime", {}).items())))
+                ready_committed = {}
+                for active_request, _ in ready:
+                    key = compatibility_key(active_request)
+                    ready_committed[key] = ready_committed.get(key, 0) + (active_request.estimated_memory_bytes or 0)
+                feasible = []
+                for candidate in pending:
+                    key = compatibility_key(candidate)
+                    limit = int(candidate.generation_parameters["runtime"]["budget_bytes"])
+                    if ready_committed.get(key, 0) + (candidate.estimated_memory_bytes or 0) <= limit:
+                        feasible.append(candidate)
                 if not feasible:
                     break
                 next_request = self._choose(feasible, "admission")
@@ -524,8 +526,10 @@ class RequestManager:
                         self._active_sessions.pop(request.request_id, None)
                     self._transition(request, RequestState.CANCELLED if request.cancel_event.is_set() else RequestState.FAILED,
                                      message=str(exc))
-            if self.batch_engine is not None:
-                self._run_batched_iteration(ready)
+            batcher = (self.batch_engine_provider(ready[0][1].engine)
+                       if ready and self.batch_engine_provider is not None else self.batch_engine)
+            if batcher is not None:
+                self._run_batched_iteration(ready, batcher)
                 cohort_started = True
                 continue
             request, session = self.order_candidates(ready)[0]
@@ -585,29 +589,36 @@ class RequestManager:
                 self._prune_locked()
         self._notify(request, "session_released")
 
-    def _run_batched_iteration(self, ready):
-        batcher = self.batch_engine
+    def _run_batched_iteration(self, ready, batcher=None):
+        batcher = batcher or self.batch_engine
+        engine = batcher.engine
+        eligible = deque(item for item in ready if item[1].engine is engine)
+        deferred = [item for item in ready if item[1].engine is not engine]
         selecting_at = time.perf_counter()
         try:
-            phase, selected = batcher.select(list(ready))
+            phase, selected = batcher.select(list(eligible))
         except Exception as exc:
-            request, session = ready.popleft()
+            request, session = eligible.popleft()
             with self._lock:
                 request.error = str(exc)
             session.state = "Failed"
             self._finish_batched_session(request, session, RequestState.FAILED)
+            ready.clear()
+            ready.extend(deferred + list(eligible))
             return
         if not selected:
-            request, session = ready.popleft()
+            request, session = eligible.popleft()
             with self._lock:
                 request.error = "no schedulable batch phase for active request"
             session.state = "Failed"
             self._finish_batched_session(request, session, RequestState.FAILED)
+            ready.clear()
+            ready.extend(deferred + list(eligible))
             return
         selected_ids = {request.request_id for request, _ in selected}
         if phase != "cancel":
             self.record_iteration(selected, time.perf_counter() - selecting_at)
-        ready_items = [item for item in ready if item[0].request_id not in selected_ids]
+        ready_items = deferred + [item for item in eligible if item[0].request_id not in selected_ids]
         ready.clear()
         ready.extend(ready_items)
         error = None

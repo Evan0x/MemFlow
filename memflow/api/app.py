@@ -22,6 +22,7 @@ from ..batching import ContinuousBatchingEngine
 from ..request_manager import InferenceRequest, RequestManager
 
 from .models import available_models
+from ..model_manager import GlobalMemoryCoordinator, ModelConfiguration, ModelManager, ModelRegistry
 from .openai_schemas import CompletionRequest
 from .benchmarks import benchmark_payload
 from .schemas import (ConfigCapabilitiesResponse, ConfigFieldCapability, ConfigResponse, ConfigUpdate,
@@ -55,6 +56,8 @@ class _State:
         self.request_engine = None
         self.request_engine_identity = None
         self.batching_engine = None
+        self.model_registry = None
+        self.model_manager = None
 
 
 def _now():
@@ -87,8 +90,8 @@ def create_app(max_queue_capacity=None):
             if state.request_manager is not None:
                 await asyncio.to_thread(state.request_manager.close, True)
             await asyncio.to_thread(state.executor.shutdown, wait=True, cancel_futures=True)
-            if state.request_engine is not None:
-                await asyncio.to_thread(state.request_engine.close)
+            if state.model_manager is not None:
+                await asyncio.to_thread(state.model_manager.close)
 
     app = FastAPI(title="MemFlow API", version="0.3.0", lifespan=lifespan)
     app.add_middleware(CORSMiddleware, allow_origins=["http://localhost", "http://127.0.0.1"],
@@ -121,6 +124,7 @@ def create_app(max_queue_capacity=None):
             return snapshot
 
     def telemetry():
+        model_management = state.model_manager.snapshot() if state.model_manager else None
         with state.lock:
             adapter = state.adapter
             engine = state.engine
@@ -205,6 +209,7 @@ def create_app(max_queue_capacity=None):
                                      kv_pool=pool_stats,
                                      prefix_cache=prefix_stats,
                                      request_scheduling=request_scheduling,
+                                     model_management=model_management,
                                      request_sessions=state.request_manager.list(limit=1)["active_sessions"])
 
     def run_inference(session_id, request, config, model_path, context_length, stop_event):
@@ -368,105 +373,77 @@ def create_app(max_queue_capacity=None):
                     state.engine = None
 
     def create_queued_session(request, manager):
-        """Reuse the loaded model for compatible cooperative request sessions."""
-        from transformers import AutoTokenizer
+        """Acquire an isolated model instance and a scheduler-managed session."""
         import torch
-
-        _, paths = available_models()
-        model_path = paths.get(request.model_id)
-        if model_path is None:
-            raise ValueError("local GPT-2 checkpoint became unavailable before execution")
         parameters = request.generation_parameters
         runtime = parameters["runtime"]
-        identity = (request.model_id, tuple(sorted(runtime.items())))
-        with state.execution_lock:
-            with state.lock:
-                legacy_future = state.future
-            if legacy_future is not None and not legacy_future.done():
-                legacy_future.result()
-            with state.lock:
-                old_engine = state.request_engine
-                old_identity = state.request_engine_identity
-            if old_engine is not None and old_identity != identity:
-                old_engine.close()
+        instance = state.model_manager.acquire(request.model_id, runtime,
+            on_event=lambda item: emit(f"engine_{item['event']}",
+                item.get("details", {}).get("request_id"),
+                engine_timestamp=item["timestamp"], **item["details"]))
+        engine = instance.engine
+        manager_capacity = engine.adapter.memory_manager.budget_bytes - engine.adapter.memory_manager.reserved_bytes
+        if (request.estimated_memory_bytes or 0) > manager_capacity:
+            state.model_manager.release(instance)
+            raise MemoryError("request estimate exceeds the current managed cache capacity")
+        tokenizer = engine._tokenizer
+        generated_ids = []
+        previous_text = ""
+
+        def on_token(token_id, count, _elapsed, _first):
+            nonlocal previous_text
+            generated_ids.append(token_id)
+            decoded = tokenizer.decode(generated_ids, skip_special_tokens=True,
+                                       clean_up_tokenization_spaces=False)
+            stops = parameters.get("stop") or ()
+            matches = [(decoded.find(value), value) for value in stops if value in decoded]
+            if matches:
+                position, _ = min(matches, key=lambda item: item[0])
+                decoded = decoded[:position]
+                request.finish_reason = "stop"
+                session.state = "Completed"
+                session.completed_at = time.time()
+            delta = decoded[len(previous_text):] if decoded.startswith(previous_text) else None
+            previous_text = decoded
+            if count == 1:
+                manager.first_token(request.request_id, at=session.first_token_at)
+            manager.update_output(request.request_id, text=decoded, generated_tokens=count)
+            emit("request_token", request.request_id, request_id=request.request_id,
+                 token_index=count, token_id=token_id, text_delta=delta,
+                 replace_text=decoded if delta is None else None)
+
+        def release_model_lease():
+            state.model_manager.release(instance)
+            if instance.active_requests == 0:
                 with state.lock:
-                    state.request_engine = None
-                    state.request_engine_identity = None
-                    state.batching_engine = None
-                    state.request_manager.batch_engine = None
-                    if state.engine is old_engine:
+                    if state.engine is engine:
                         state.engine = None
                         state.adapter = None
-            with state.lock:
-                engine = state.request_engine
-            if engine is None:
-                tokenizer = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
-                engine = MemFlowEngine(EngineConfig.from_mapping(runtime),
-                    on_event=lambda item: emit(f"engine_{item['event']}",
-                        item.get("details", {}).get("request_id"),
-                        engine_timestamp=item["timestamp"], **item["details"]))
-                try:
-                    engine.initialize(str(model_path), tokenizer=tokenizer, local_files_only=True)
-                except Exception:
-                    engine.close()
-                    raise
-                with state.lock:
-                    state.request_engine = engine
-                    state.request_engine_identity = identity
-                    state.engine = engine
-                    state.adapter = engine.adapter
-                    state.metrics = {}
-                    state.session = None
-                    state.batching_engine = ContinuousBatchingEngine(
-                        engine, mode=batch_mode, max_batch_size=max_batch_size,
-                        token_budget=batch_token_budget,
-                        prefill_token_budget=prefill_token_budget,
-                        decode_token_budget=decode_token_budget,
-                        request_selector=state.request_manager.order_candidates,
-                        on_event=lambda details: emit("batch_iteration", request_ids=details["request_ids"],
-                                                      phase=details["phase"], batch_size=details["batch_size"],
-                                                      generated_tokens=details["generated_tokens"],
-                                                      duration_seconds=details["duration_seconds"]))
-                    state.request_manager.batch_engine = state.batching_engine
-            manager_capacity = engine.adapter.memory_manager.budget_bytes - engine.adapter.memory_manager.reserved_bytes
-            if (request.estimated_memory_bytes or 0) > manager_capacity:
-                raise MemoryError("request estimate exceeds the current managed cache capacity")
-            tokenizer = engine._tokenizer
-            generated_ids = []
-            previous_text = ""
+                    if state.request_engine is engine:
+                        state.request_engine = None
+                        state.request_engine_identity = None
+                        state.batching_engine = None
 
-            def on_token(token_id, count, _elapsed, _first):
-                nonlocal previous_text
-                generated_ids.append(token_id)
-                decoded = tokenizer.decode(generated_ids, skip_special_tokens=True,
-                                           clean_up_tokenization_spaces=False)
-                stops = parameters.get("stop") or ()
-                matches = [(decoded.find(value), value) for value in stops if value in decoded]
-                if matches:
-                    position, _ = min(matches, key=lambda item: item[0])
-                    decoded = decoded[:position]
-                    request.finish_reason = "stop"
-                    session.state = "Completed"
-                    session.completed_at = time.time()
-                delta = decoded[len(previous_text):] if decoded.startswith(previous_text) else None
-                previous_text = decoded
-                if count == 1:
-                    manager.first_token(request.request_id, at=session.first_token_at)
-                manager.update_output(request.request_id, text=decoded, generated_tokens=count)
-                emit("request_token", request.request_id, request_id=request.request_id,
-                     token_index=count, token_id=token_id, text_delta=delta,
-                     replace_text=decoded if delta is None else None)
-
+        try:
             session = engine.create_session(
                 torch.tensor([request.input_tokens], dtype=torch.long),
                 parameters["max_new_tokens"], temperature=parameters["temperature"],
                 top_k=parameters["top_k"], top_p=parameters["top_p"],
                 seed=parameters["seed"], session_id=request.request_id,
-                stop_event=request.cancel_event, on_token=on_token)
-            with state.lock:
-                state.session_id = request.request_id
-                state.status = "running"
-            return session
+                stop_event=request.cancel_event, on_token=on_token,
+                on_close=release_model_lease)
+        except Exception:
+            state.model_manager.release(instance)
+            raise
+        with state.lock:
+            state.session_id = request.request_id
+            state.status = "running"
+            state.request_engine = engine
+            state.request_engine_identity = (request.model_id, tuple(sorted(runtime.items())))
+            state.engine = engine
+            state.adapter = engine.adapter
+            state.batching_engine = instance.batcher
+        return session
 
     def request_event(event, snapshot, details):
         compact = dict(snapshot)
@@ -480,17 +457,16 @@ def create_app(max_queue_capacity=None):
 
     def _run_legacy_serial(session_id, request, config, model_path, context_length, stop_event):
         with state.execution_lock:
+            if state.model_manager is not None:
+                for descriptor in state.model_registry.list():
+                    state.model_manager.unload(descriptor.model_id)
             with state.lock:
-                request_engine = state.request_engine
                 state.request_engine = None
                 state.request_engine_identity = None
                 state.batching_engine = None
-                state.request_manager.batch_engine = None
-                if state.engine is request_engine and request_engine is not None:
+                if state.engine is not None and state.future is not None:
                     state.engine = None
                     state.adapter = None
-            if request_engine is not None:
-                request_engine.close()
             run_inference(session_id, request, config, model_path, context_length, stop_event)
 
     capacity = max_queue_capacity
@@ -517,22 +493,82 @@ def create_app(max_queue_capacity=None):
         max_sessions = 1
     request_policy = os.environ.get("MEMFLOW_REQUEST_POLICY", "fifo")
     def request_context(requests):
-        with state.lock:
-            engine, identity = state.request_engine, state.request_engine_identity
+        first = requests[0] if requests else None
+        instance = (state.model_manager.get_instance(
+            first.model_id, first.generation_parameters.get("runtime", {}))
+            if first is not None and state.model_manager is not None else None)
+        engine = instance.engine if instance else None
         budget = engine.adapter.memory_manager.budget_bytes if engine and engine.adapter else max(
             (item.generation_parameters.get("runtime", {}).get("budget_bytes", 1) for item in requests), default=1)
         def prefix_lookup(item):
-            if (engine is None or engine.prefix_cache is None or identity !=
-                    (item.model_id, tuple(sorted(item.generation_parameters.get("runtime", {}).items())))):
+            item_instance = (state.model_manager.get_instance(
+                item.model_id, item.generation_parameters.get("runtime", {}))
+                if state.model_manager is not None else None)
+            if item_instance is None or item_instance.engine.prefix_cache is None:
                 return 0
-            return engine.prefix_cache.preview(item.input_tokens)
+            return item_instance.engine.prefix_cache.preview(item.input_tokens)
         return budget, prefix_lookup
     state.request_manager = RequestManager(lambda request, manager: None,
                                            session_factory=create_queued_session,
                                            max_concurrent_sessions=max_sessions,
                                            max_queue_capacity=max(1, capacity),
                                            on_event=request_event, batch_mode=batch_mode,
-                                           scheduling_policy=request_policy, context_provider=request_context)
+                                           scheduling_policy=request_policy, context_provider=request_context,
+                                           batch_engine_provider=lambda engine: (
+                                               state.model_manager.batch_engine(engine)
+                                               if state.model_manager is not None else None))
+
+    descriptors, model_paths = available_models()
+    try:
+        global_budget = max(1, int(os.environ.get("MEMFLOW_GLOBAL_MEMORY_BYTES", state.config["budget_bytes"])))
+        configured_quotas = json.loads(os.environ.get("MEMFLOW_MODEL_QUOTAS", "{}"))
+        if not isinstance(configured_quotas, dict) or any(
+                not isinstance(value, int) or value < 1 for value in configured_quotas.values()):
+            raise ValueError
+        idle_seconds = max(0.0, float(os.environ.get("MEMFLOW_MODEL_IDLE_SECONDS", "300")))
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError("invalid global model memory or quota environment configuration") from exc
+    model_configs = [ModelConfiguration(
+        model_id=item["id"], architecture="gpt2", path=model_paths[item["id"]],
+        context_length=item["context_length"],
+        quota_bytes=configured_quotas.get(item["id"]), metadata=item)
+        for item in descriptors if item.get("available") and item["id"] in model_paths]
+    state.model_registry = ModelRegistry(model_configs)
+    coordinator = GlobalMemoryCoordinator(global_budget, configured_quotas)
+
+    def load_model(config, requested_runtime, quota, on_event):
+        from transformers import AutoTokenizer
+        model_runtime = dict(requested_runtime)
+        model_runtime["budget_bytes"] = min(quota, int(model_runtime.get("budget_bytes", quota)))
+        model_runtime["dynamic_budget"] = False
+        model_runtime["min_budget_bytes"] = model_runtime["budget_bytes"]
+        model_runtime["max_budget_bytes"] = model_runtime["budget_bytes"]
+        if model_runtime.get("kv_budget_bytes") is not None:
+            model_runtime["kv_budget_bytes"] = min(model_runtime["kv_budget_bytes"], model_runtime["budget_bytes"])
+        tokenizer = AutoTokenizer.from_pretrained(str(config.path), local_files_only=True)
+        engine = MemFlowEngine(EngineConfig.from_mapping(model_runtime), on_event=on_event)
+        try:
+            engine.initialize(str(config.path), tokenizer=tokenizer, local_files_only=True)
+            return engine
+        except Exception:
+            engine.close()
+            raise
+
+    def make_model_batcher(engine):
+        return ContinuousBatchingEngine(
+            engine, mode=batch_mode, max_batch_size=max_batch_size,
+            token_budget=batch_token_budget, prefill_token_budget=prefill_token_budget,
+            decode_token_budget=decode_token_budget,
+            request_selector=state.request_manager.order_candidates,
+            on_event=lambda details: emit("batch_iteration", request_ids=details["request_ids"],
+                                          phase=details["phase"], batch_size=details["batch_size"],
+                                          generated_tokens=details["generated_tokens"],
+                                          duration_seconds=details["duration_seconds"]))
+
+    state.model_manager = ModelManager(
+        state.model_registry, coordinator, load_model, make_model_batcher,
+        idle_timeout_seconds=idle_seconds,
+        eviction_policy=os.environ.get("MEMFLOW_MODEL_EVICTION_POLICY", "lru").lower())
 
     def tokenize_for_request(model_path, prompt):
         from transformers import AutoTokenizer
@@ -585,9 +621,8 @@ def create_app(max_queue_capacity=None):
                                    "top_k": 0, "top_p": body.top_p, "seed": body.seed,
                                    "stop": stops, "runtime": runtime})
         try:
-            with state.lock:
-                state.request_manager.submit(
-                    item, admission_check=lambda candidate: estimate_request(candidate, descriptor, runtime, model_path))
+            state.request_manager.submit(
+                item, admission_check=lambda candidate: estimate_request(candidate, descriptor, runtime, model_path))
         except OverflowError as exc:
             raise HTTPException(429, str(exc)) from exc
         except ValueError as exc:
@@ -682,10 +717,12 @@ def create_app(max_queue_capacity=None):
         rounded = ((sequence + runtime["kv_block_size"] - 1) // runtime["kv_block_size"]) * runtime["kv_block_size"]
         estimate = (2 * layers * hidden * rounded * 4 if runtime["kv_cache"]
                     else 8 * hidden * sequence * 4)
-        limit = min(runtime["budget_bytes"], runtime.get("kv_budget_bytes") or runtime["budget_bytes"])
+        model_quota = state.model_manager.admission_capacity(request.model_id, runtime)
+        limit = min(runtime["budget_bytes"], runtime.get("kv_budget_bytes") or runtime["budget_bytes"],
+                    model_quota)
         if estimate > limit:
             kind = "projected KV-cache" if runtime["kv_cache"] else "estimated request workspace"
-            return estimate, f"{kind} estimate ({estimate} bytes) exceeds configured request capacity ({limit} bytes)"
+            return estimate, f"{kind} estimate ({estimate} bytes) exceeds model admission capacity ({limit} bytes)"
         return estimate, None
 
     @app.get("/api/health", response_model=StatusResponse)
@@ -709,6 +746,21 @@ def create_app(max_queue_capacity=None):
     async def models():
         descriptors, _ = available_models()
         return ModelsResponse(timestamp=_now(), models=descriptors)
+
+    @app.get("/api/model-management")
+    async def model_management():
+        return {"timestamp": _now(), **state.model_manager.snapshot()}
+
+    @app.post("/api/models/{model_id}/unload")
+    async def unload_model(model_id: str):
+        if state.model_registry.get(model_id) is None:
+            raise HTTPException(404, "registered local model not found")
+        try:
+            unloaded = state.model_manager.unload(model_id)
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"timestamp": _now(), "model_id": model_id, "unloaded_instances": unloaded,
+                "model_management": state.model_manager.snapshot()}
 
     @app.get("/api/inference/session", response_model=SessionResponse)
     async def inference_session():
@@ -779,9 +831,8 @@ def create_app(max_queue_capacity=None):
                                    generation_parameters=parameters, prompt=body.prompt,
                                    created_at=submitted_at, priority=body.priority)
         try:
-            with state.lock:
-                snapshot = state.request_manager.submit(
-                    request, admission_check=lambda item: estimate_request(item, descriptor, runtime, model_path))
+            snapshot = state.request_manager.submit(
+                request, admission_check=lambda item: estimate_request(item, descriptor, runtime, model_path))
         except OverflowError as exc:
             raise HTTPException(429, str(exc)) from exc
         except ValueError as exc:

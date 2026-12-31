@@ -103,6 +103,8 @@ Endpoints:
 - `GET /api/health` — service and inference status.
 - `GET /api/system` — host, Python, CPU, total-memory, and CPU/MPS availability information.
 - `GET /api/models` — supported model descriptors.
+- `GET /api/model-management` — registered and loaded local models, per-instance quota and resident managed bytes, active request count, load latency, global allocations, idle age, and model eviction policy.
+- `POST /api/models/{model_id}/unload` — unload all idle runtime instances for a registered model; returns HTTP 409 while that model has active requests.
 - `GET /api/inference/session` — current or last session snapshot, generated text, bounded KV samples, events, and final metrics.
 - `GET /api/config` — saved configuration for the next inference session.
 - `GET /api/config/capabilities` — editable fields, choices, limits, reload requirements, and unavailable engine controls.
@@ -148,6 +150,36 @@ are rejected before enqueueing. Active estimates are also checked against the
 shared budget before admitting another compatible session. This estimate does not model total process
 RSS and does not guarantee that the operating system will avoid memory
 pressure.
+
+## Multiple local models and memory quotas
+
+MemFlow discovers complete GPT-2 checkpoints under `models/<name>/` (or the
+directory selected by `MEMFLOW_MODEL_DIR`) and a locally cached GPT-2 checkpoint.
+Each registered model remains unloaded until its first admitted request. Every
+runtime configuration gets an isolated `MemFlowEngine`, tensor store, weight
+records, KV block pool, and prefix cache. The request scheduler can interleave
+and batch requests only within the same engine; different model architectures
+and checkpoints never share weights or KV blocks. GPT-2 is the only supported
+architecture in this phase.
+
+`MEMFLOW_GLOBAL_MEMORY_BYTES` sets the process-wide managed cache quota. It
+defaults to the existing single-engine `budget_bytes` configuration
+(256 MiB). `MEMFLOW_MODEL_QUOTAS` optionally sets per-model upper limits as a
+JSON object keyed by model ID, for example
+`{"local:small":134217728,"local:large":268435456}`. The coordinator
+redistributes the global allowance across loaded model runtime instances using
+active request counts as demand. Each model's existing memory manager still
+accounts for resident weights, resident KV blocks, and prefetch reservations
+inside its assigned quota. Temporary compute allocations and total process RSS
+are not hard capped by this logical managed-memory budget.
+
+`MEMFLOW_MODEL_IDLE_SECONDS` controls idle unloading (default 300; zero unloads
+as soon as an instance becomes idle). `MEMFLOW_MODEL_EVICTION_POLICY` accepts
+`lru` (default) or `lfu`. An active request holds a model lease, so manual and
+idle eviction skip that instance until the request closes. If quotas cannot be
+redistributed safely under current pinned/reserved allocations, new model
+admission fails with a resource error. The implementation does not load all
+registered checkpoints at startup and does not provide cross-process sharing.
 
 Request states are `Queued`, `Admitted`, `Prefilling`, `Decoding`,
 `Completed`, `Cancelled`, and `Failed`. State transitions and output updates
