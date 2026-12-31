@@ -9,5 +9,6 @@ const ExecutionGraphPage = lazy(() => import('./ExecutionGraphPage').then(module
 const PoliciesPage = lazy(() => import('./PoliciesPage').then(module => ({ default: module.PoliciesPage })))
 const PlaygroundPage = lazy(() => import('./PlaygroundPage').then(module => ({ default: module.PlaygroundPage })))
 const BenchmarksPage = lazy(() => import('./BenchmarksPage').then(module => ({ default: module.BenchmarksPage })))
+const ServingPage = lazy(() => import('./ServingPage').then(module => ({ default: module.ServingPage })))
 
-export default function App() { return <Routes><Route element={<Layout/>}><Route path="/" element={<Overview/>}/><Route path="/memory" element={<Memory/>}/><Route path="/execution" element={<ExecutionGraphPage/>}/><Route path="/policies" element={<PoliciesPage/>}/><Route path="/playground" element={<PlaygroundPage/>}/><Route path="/benchmarks" element={<BenchmarksPage/>}/><Route path="/settings" element={<Settings/>}/><Route path="*" element={<Navigate to="/" replace/>}/></Route></Routes> }
+export default function App() { return <Routes><Route element={<Layout/>}><Route path="/" element={<Overview/>}/><Route path="/serving" element={<ServingPage/>}/><Route path="/memory" element={<Memory/>}/><Route path="/execution" element={<ExecutionGraphPage/>}/><Route path="/policies" element={<PoliciesPage/>}/><Route path="/playground" element={<PlaygroundPage/>}/><Route path="/benchmarks" element={<BenchmarksPage/>}/><Route path="/settings" element={<Settings/>}/><Route path="*" element={<Navigate to="/" replace/>}/></Route></Routes> }

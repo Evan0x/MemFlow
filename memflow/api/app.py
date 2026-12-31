@@ -841,7 +841,7 @@ def create_app(max_queue_capacity=None):
 
     @app.get("/api/requests/{request_id}", response_model=RequestResponse)
     async def get_request(request_id: str):
-        snapshot = state.request_manager.get(request_id)
+        snapshot = state.request_manager.get(request_id, include_prompt=True)
         if snapshot is None:
             raise HTTPException(404, "inference request not found")
         return RequestResponse(timestamp=_now(), request=snapshot)

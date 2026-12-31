@@ -49,6 +49,7 @@ class ContinuousBatchingEngine:
         self.active_seconds = 0.0
         self.scheduling_overhead_seconds = 0.0
         self._last_model_phase = None
+        self.last_batch = None
 
     def select(self, ready):
         """Choose one phase and a capacity-safe cohort in FIFO order."""
@@ -112,6 +113,10 @@ class ContinuousBatchingEngine:
     def run_iteration(self, phase, items):
         if not items:
             return
+        with self._lock:
+            self.last_batch = {"phase": phase, "request_ids": [request.request_id for request, _ in items],
+                               "model_id": items[0][0].model_id, "batch_size": len(items),
+                               "timestamp": time.time()}
         started = time.perf_counter()
         generated_before = sum(session.generated_tokens for _, session in items)
         processed = []
@@ -261,5 +266,6 @@ class ContinuousBatchingEngine:
                     "aggregate_tokens_per_second": self.total_generated_tokens / (self.active_seconds + self.scheduling_overhead_seconds)
                     if self.active_seconds + self.scheduling_overhead_seconds else None,
                     "generated_tokens": self.total_generated_tokens,
+                    "last_batch": dict(self.last_batch) if self.last_batch else None,
                     "active_seconds": self.active_seconds,
                     "scheduling_overhead_seconds": self.scheduling_overhead_seconds}

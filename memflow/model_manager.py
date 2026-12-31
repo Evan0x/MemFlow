@@ -310,7 +310,13 @@ class ModelManager:
                             "quota_bytes": item.quota_bytes, "active_requests": item.active_requests,
                             "load_latency_seconds": item.load_seconds, "loaded_at": item.loaded_at,
                             "idle_seconds": max(0.0, time.time() - item.last_used),
-                            "configured_cap_bytes": by_key.get(key, {}).get("configured_cap_bytes")}
+                            "configured_cap_bytes": by_key.get(key, {}).get("configured_cap_bytes"),
+                            "batching": item.batcher.snapshot(),
+                            "kv_pool": (item.engine.adapter.memory_manager.kv_pool.snapshot()
+                                        if item.engine.adapter.memory_manager.kv_pool else None),
+                            "prefix_cache": (item.engine.prefix_cache.snapshot()
+                                             if item.engine.prefix_cache else None),
+                            "sessions": item.engine.sessions()}
                       for key, item in self._instances.items()}
             registered = [{"model_id": item.model_id, "architecture": item.architecture,
                            "available": item.path.is_dir(), "path": str(item.path),

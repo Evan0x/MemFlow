@@ -1,6 +1,6 @@
 import { Suspense, useEffect, useRef, useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
-import { Activity, BarChart3, BrainCircuit, ChevronLeft, ChevronRight, GitBranch, Menu, MemoryStick, Play, Settings2, SlidersHorizontal, X } from 'lucide-react'
+import { Activity, BarChart3, BrainCircuit, ChevronLeft, ChevronRight, GitBranch, Menu, MemoryStick, Play, ServerCog, Settings2, SlidersHorizontal, X } from 'lucide-react'
 import { api } from '../lib/api'
 import { useRuntimeStore } from '../store/useRuntimeStore'
 import type { InferenceSession, TelemetryResponse } from '../types/api'
@@ -8,6 +8,7 @@ import { EmptyState, StatusIndicator } from './ui'
 
 const navigation = [
   { to: '/', label: 'Overview', icon: Activity },
+  { to: '/serving', label: 'Serving Overview', icon: ServerCog },
   { to: '/memory', label: 'Memory', icon: MemoryStick },
   { to: '/execution', label: 'Execution Graph', icon: GitBranch },
   { to: '/policies', label: 'Optimization Policies', icon: SlidersHorizontal },

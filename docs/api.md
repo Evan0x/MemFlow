@@ -98,6 +98,30 @@ npm run dev
 The dashboard uses `http://127.0.0.1:8000` by default. Set
 `VITE_MEMFLOW_API_URL` for a different local API address.
 
+The Console's **Serving Overview** page reads the request queue, scheduler
+telemetry, per-model allocations, batch counters, and physical KV block mappings
+from the existing API. Copyable request examples are available on that page.
+Useful local endpoints include:
+
+```bash
+curl 'http://127.0.0.1:8000/api/requests?limit=512'
+curl 'http://127.0.0.1:8000/api/model-management'
+curl 'http://127.0.0.1:8000/api/request-scheduling'
+curl -X POST 'http://127.0.0.1:8000/api/requests' \
+  -H 'Content-Type: application/json' \
+  -d '{"model_id":"local:gpt2","prompt":"MemFlow is","max_new_tokens":32,"temperature":0.8,"top_p":0.95,"seed":42}'
+curl -X POST 'http://127.0.0.1:8000/api/requests/REQUEST_ID/cancel'
+```
+
+`GET /api/requests?limit=N` returns up to 512 retained lifecycle records;
+completed and failed request latency percentiles in the Console use those
+observed samples and are marked unavailable until their sample threshold is
+met. `/api/model-management` reports loaded engines and their allocated,
+weight-resident, KV-resident, and reservation bytes. Its KV pool includes
+bounded physical block details and sequence/layer logical-to-physical maps.
+`GET /ws/metrics` carries the same bounded model snapshot with live engine
+batch counters and prefix-cache measurements.
+
 Endpoints:
 
 - `GET /api/health` — service and inference status.

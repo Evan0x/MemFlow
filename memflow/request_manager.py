@@ -421,10 +421,15 @@ class RequestManager:
             self._notify(request, "state_changed", state=RequestState.CANCELLED.value)
         return snapshot
 
-    def get(self, request_id: str) -> Optional[dict]:
+    def get(self, request_id: str, *, include_prompt: bool = False) -> Optional[dict]:
         with self._lock:
             request = self._records.get(request_id)
-            return request.snapshot() if request else None
+            if request is None:
+                return None
+            snapshot = request.snapshot()
+            if include_prompt:
+                snapshot["prompt"] = request.prompt
+            return snapshot
 
     def list(self, limit: int = 100) -> dict:
         with self._lock:

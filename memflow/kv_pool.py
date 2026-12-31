@@ -220,6 +220,24 @@ class KVBlockPool:
         with self._lock:
             active = [block for block in self._blocks.values() if block.ref_count]
             active_resident = [block for block in active if block.key is not None]
+            block_details = [{"physical_id": block.physical_id, "allocated": block.ref_count > 0,
+                              "ref_count": block.ref_count, "resident": block.key is not None,
+                              "offloaded": bool(block.ref_count and block.used_tokens and block.key is None),
+                              "used_tokens": block.used_tokens, "capacity_tokens": block.capacity_tokens}
+                             for block in list(self._blocks.values())[:512]]
+            mappings = []
+            if self.memory_manager is not None:
+                for cache in self.memory_manager.kv_caches:
+                    for layer, entries in cache.block_table().items():
+                        for entry in entries:
+                            mappings.append({"sequence_id": cache.sequence_id, "layer": layer,
+                                             **entry})
+                            if len(mappings) >= 2048:
+                                break
+                        if len(mappings) >= 2048:
+                            break
+                    if len(mappings) >= 2048:
+                        break
             resident = self.resident_bytes
             used = sum(block.logical_bytes for block in active_resident)
             active_capacity = sum(block.capacity_bytes for block in active_resident)
@@ -227,6 +245,9 @@ class KVBlockPool:
                     "sequence_count": len(self.memory_manager.kv_caches) if self.memory_manager is not None else None,
                     "physical_blocks": len(self._blocks), "active_blocks": len(active),
                     "free_blocks": sum(map(len, self._free.values())), "shared_blocks": sum(block.ref_count > 1 for block in active),
+                    "offloaded_blocks": sum(block.ref_count > 0 and block.used_tokens > 0 and block.key is None
+                                             for block in self._blocks.values()),
+                    "blocks": block_details, "mappings": mappings,
                     "resident_bytes": resident, "peak_resident_bytes": self.peak_resident_bytes,
                     "free_resident_bytes": resident - active_capacity,
                     "shared_resident_capacity_avoided_bytes": sum(
