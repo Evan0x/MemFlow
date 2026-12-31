@@ -311,22 +311,41 @@ See [RELEASE_NOTES.md](RELEASE_NOTES.md) and [LICENSE](LICENSE).
 
 ## Local serving load benchmark (v0.3.0)
 
-The `serving` suite uses the locally installed GPT-2 checkpoint and the same
-request manager and batching engine used by FastAPI. It does not call an
-external model API. For the recorded bounded run:
+The `serving` suite uses locally registered GPT-2 checkpoints and MemFlow's
+request manager, batching engine, model registry, model manager, and global
+memory coordinator. It does not call an external model API. Create the second,
+small random-weight GPT-2 compatibility fixture from the existing local
+tokenizer, then run the five-repeat workload:
 
 ```bash
+python3 scripts/create_tiny_gpt2_checkpoint.py models/gpt2-tiny \
+  --tokenizer-from models/gpt2 --seed 3100
 python -m memflow.cli benchmark --suite serving --model models/gpt2 \
   --output-dir benchmark-results-serving --concurrency-levels 1,2,4,8,16 \
-  --requests 16 --prompt-tokens 32 --new-tokens 2 --warmups 2 --repeats 2 \
+  --requests 16 --prompt-tokens 32 --new-tokens 2 --warmups 2 --repeats 5 \
   --timeout-seconds 180 --batch-token-budget 512
 ```
 
 `--load-mode fixed` queues a bounded burst for each concurrency level. A
 2 requests/second controlled-arrival case is also included; use
 `--load-mode rate --arrival-rate N` to apply a rate to the concurrency sweep.
-The command writes `results.json`, `results.csv`, and two PNG charts. The local
-Console Benchmarks page reads these artifacts when the API is running. See
+The command writes `results.json`, repeat-level `results.csv`, aggregated
+`results_summary.csv`, and two PNG charts. JSON summaries include mean, median,
+standard deviation, and P50/P95/P99 latency statistics. The tiny checkpoint is
+randomly initialized for architecture and routing checks; it is not a useful
+language model. The local Console Benchmarks page reads these artifacts when
+the API is running. See
 [docs/benchmark_report.md](docs/benchmark_report.md) for measured findings and
-unsupported comparisons. Results are from one machine and checkpoint; they do
-not establish superiority over production serving systems.
+unsupported comparisons. Results are from one machine and these two local
+checkpoints; they do not establish superiority over production serving systems.
+
+The five-repeat CPU sweep measured mean throughput of **20.9, 33.3, 53.7,
+74.6, and 77.9 tokens/s** at concurrency 1, 2, 4, 8, and 16. On the matched
+unique-prompt case, sequential/static/continuous FIFO measured **19.2/51.3/47.7
+tokens/s**; adaptive continuous measured **48.2 tokens/s**. The identical
+repeated-prefix case measured **53.7 tokens/s** with caching and **40.7** with
+caching disabled. The cold second-model switch request averaged **116.8 ms**;
+the warm switch back averaged **101.8 ms**. The global coordinator assigned
+512 MiB quota to each model; measured managed use after requests was 1.14 MiB,
+separate from the 1.25 GiB multi-model process RSS peak. These are local sample
+results, not general performance guarantees.

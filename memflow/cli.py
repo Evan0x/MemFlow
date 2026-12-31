@@ -126,7 +126,6 @@ def build_parser():
     benchmark.add_argument("--kv-budget-bytes", type=int, default=64 * 1024 * 1024)
     benchmark.add_argument("--prefix-cache-bytes", type=int, default=16 * 1024 * 1024)
     benchmark.add_argument("--batch-token-budget", type=int, default=2048)
-    benchmark.add_argument("--advanced-storage", action="store_true")
     benchmark.set_defaults(function=_benchmark)
     return parser
 

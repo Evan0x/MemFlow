@@ -39,6 +39,8 @@ tensor-storage/
 # Local benchmark, capture, and session artifacts
 benchmark-results/
 benchmark-results*/
+!benchmark-results-serving/
+!benchmark-results-serving/**
 results/
 captures/
 *.mp4

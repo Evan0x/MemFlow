@@ -156,23 +156,32 @@ JSON/CSV output. The full 23-row dataset and charts are under
 ## v0.3.0 serving workload evaluation
 
 The Phase 34 load runner uses the production local request manager, isolated
-sessions, and continuous batching engine. The bounded run used one local GPT-2
-checkpoint on CPU, concurrency 1/2/4/8/16, 16 requests per repeat, two warm-ups,
-and two repeats. Its measured environment, exact cases, JSON/CSV exports, and
-charts are documented in [benchmark_report.md](benchmark_report.md) and stored
-under `benchmark-results-serving/`.
+sessions, continuous batching engine, model registry/manager, and global memory
+coordinator. It measures the available pretrained GPT-2 checkpoint and a small
+random-weight two-layer GPT-2 fixture. Use the exact five-repeat results in
+[benchmark_report.md](benchmark_report.md) and `benchmark-results-serving/`;
+that report documents the local hardware, model hashes, workload matrix,
+aggregate statistics, CSV/JSON outputs, and charts.
 
-Throughput rose from 20.0 tokens/s at concurrency 1 to 82.0 at concurrency 8,
-then measured 79.4 at concurrency 16. P50 end-to-end latency across those
-levels measured 897, 580, 426, 388, and 340 ms. The unique-prefix mode cases
-measured 19.8 tokens/s sequential, 52.5 static, and 52.5 continuous/FIFO;
-two repeats do not establish general superiority. Greedy output matched the
-local Transformers reference exactly. A manual request lifecycle check
-cancelled one active request while another completed and observed isolated
-session/token state plus zero active KV blocks and reservations after cleanup.
+The benchmark exercises sequential, static, and continuous modes, identical
+prefix-cache on/off workloads, and FIFO/adaptive request policies. A two-model
+switch case records cold loads, warm switching, per-model memory, and global
+quotas. Manual lifecycle work observed prefix block reference sharing while a
+request was active, reference release after cancellation, and zero active KV
+blocks after clearing the retained prefix. Greedy output matches the local
+Transformers reference and repeated same-seed model output matches exactly.
 
-Only one GPT-2 checkpoint and the paged KV allocator are available here. The
-v0.2.0 tag has no request manager or batching engine, and no matched external
-serving setup was available. Multi-model, alternate KV allocator, and external
-engine comparisons are therefore unmeasured. These CPU results are a local
-engineering sample, not a production inference performance claim.
+The tiny random-weight fixture validates architecture, routing, and memory
+coordination only; it is not an output-quality model. The paged allocator has no
+non-paged comparison, v0.2.0 has no request manager or batching engine, and no
+matched external serving system was available. These local CPU results are not
+a production inference performance claim.
+
+Five-repetition mean tokens/s at concurrency 1/2/4/8/16 were 20.92/33.34/
+53.74/74.59/77.91, with respective standard deviations 0.57/1.72/3.14/5.88/
+2.14. At concurrency 4 on the matched unique-prompt workload, sequential,
+static, continuous FIFO, and continuous adaptive measured 19.24/51.26/47.74/
+48.20 tokens/s. Prefix caching on/off measured 53.74/40.65 tokens/s on the
+identical repeated-prefix workload. Cold second-model switching averaged
+116.8 ms and warm switching back 101.8 ms. Full P50/P95/P99 and mean/median/
+standard-deviation measurements are in the generated summary CSV and JSON.

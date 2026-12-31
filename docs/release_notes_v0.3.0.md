@@ -41,22 +41,30 @@
 ## Phase 34 — Serving load benchmark and release evaluation
 
 - Added `memflow benchmark --suite serving`, a local workload generator using
-the existing request manager and batching engine. It supports fixed bursts,
+  the existing request manager, batching engine, model registry/manager, and
+  global memory coordinator. It supports fixed bursts,
 rate-controlled arrivals, prompt/generation sizes, repeated/unique prompts,
-concurrency 1/2/4/8/16, sequential/static/continuous modes, FIFO/shortest-job,
+  concurrency 1/2/4/8/16, sequential/static/continuous modes, FIFO/adaptive,
 and prefix-cache ablation.
 - Exports repeat-level JSON and CSV, environment/model configuration, request
 success/failure/cancellation and achieved concurrency, latency percentiles,
 TTFT, inter-token latency, queue wait, process RSS, managed bytes, KV pool
 utilization/fragmentation, and prefix reuse. It generates throughput/concurrency
 and latency/throughput charts. The existing Benchmarks page displays its rows.
-- Local greedy output was checked against Transformers reference inference.
+- The benchmark summary records mean, median, standard deviation, and P50/P95/P99
+  statistics. Five measured repetitions are used for each feasible workload.
+- Added `scripts/create_tiny_gpt2_checkpoint.py` to create a local, random-weight
+  two-layer GPT-2 fixture using the already-installed GPT-2 tokenizer. This
+  permits two-model routing and global quota checks without downloading weights.
+- Local greedy output was checked against Transformers reference inference; the
+  model-switch workload checks deterministic repeated output and routing.
 The actual measured run, release metadata, reproducibility command, and
 limitations are recorded in [docs/benchmark_report.md](benchmark_report.md).
 
 ### Not evaluated
 
-This checkout has one local GPT-2 checkpoint. Multi-model workload comparison,
-non-paged KV comparison, and a v0.2.0 request-serving comparison are unavailable
-because the historical tag has no request manager or batching engine. No
+The second checkpoint is a randomly initialized compatibility fixture, not a
+language-quality model. Non-paged KV comparison and a v0.2.0 request-serving
+comparison are unavailable because the allocator is paged-only and the
+historical tag has no request manager or batching engine. No
 external serving baseline was run because a comparable local setup was absent.
