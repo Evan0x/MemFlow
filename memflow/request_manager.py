@@ -42,6 +42,7 @@ class InferenceRequest:
     prompt: str = ""
     generated_text: str = ""
     generated_tokens: int = 0
+    finish_reason: Optional[str] = None
     error: Optional[str] = None
     session_metrics: Optional[dict] = None
     cancel_event: Event = field(default_factory=Event, repr=False, compare=False)
@@ -68,6 +69,7 @@ class InferenceRequest:
             "estimated_memory_bytes": self.estimated_memory_bytes,
             "priority": self.priority,
             "generated_tokens": self.generated_tokens,
+            "finish_reason": self.finish_reason,
         }
 
     def snapshot(self) -> dict:
@@ -84,6 +86,7 @@ class InferenceRequest:
             "priority": self.priority,
             "generated_text": self.generated_text,
             "generated_tokens": self.generated_tokens,
+            "finish_reason": self.finish_reason,
             "error": self.error,
             "session_metrics": dict(self.session_metrics) if self.session_metrics else None,
         }

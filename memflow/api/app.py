@@ -1,8 +1,10 @@
 """Local FastAPI API for MemFlow sessions and telemetry."""
 
 import asyncio
+import json
 import os
 import platform
+import secrets
 import time
 import uuid
 from collections import deque
@@ -20,6 +22,7 @@ from ..batching import ContinuousBatchingEngine
 from ..request_manager import InferenceRequest, RequestManager
 
 from .models import available_models
+from .openai_schemas import CompletionRequest
 from .benchmarks import benchmark_payload
 from .schemas import (ConfigCapabilitiesResponse, ConfigFieldCapability, ConfigResponse, ConfigUpdate,
                       InferenceStart, ModelsResponse, SessionResponse, StatusResponse, SystemResponse,
@@ -64,8 +67,9 @@ def _metric(value, unit, available=True, reason=None):
 
 def create_app(max_queue_capacity=None):
     try:
-        from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+        from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
         from fastapi.middleware.cors import CORSMiddleware
+        from fastapi.responses import StreamingResponse
     except ImportError as exc:
         raise ImportError("API dependencies unavailable; install with: python -m pip install -e '.[api]'") from exc
     state = _State()
@@ -436,6 +440,14 @@ def create_app(max_queue_capacity=None):
                 generated_ids.append(token_id)
                 decoded = tokenizer.decode(generated_ids, skip_special_tokens=True,
                                            clean_up_tokenization_spaces=False)
+                stops = parameters.get("stop") or ()
+                matches = [(decoded.find(value), value) for value in stops if value in decoded]
+                if matches:
+                    position, _ = min(matches, key=lambda item: item[0])
+                    decoded = decoded[:position]
+                    request.finish_reason = "stop"
+                    session.state = "Completed"
+                    session.completed_at = time.time()
                 delta = decoded[len(previous_text):] if decoded.startswith(previous_text) else None
                 previous_text = decoded
                 if count == 1:
@@ -526,6 +538,131 @@ def create_app(max_queue_capacity=None):
         from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
         return tokenizer(prompt, return_tensors="pt")["input_ids"][0].tolist()
+
+    def local_api_auth(request):
+        expected = os.environ.get("MEMFLOW_API_KEY")
+        if expected and not secrets.compare_digest(request.headers.get("authorization", ""), f"Bearer {expected}"):
+            raise HTTPException(401, "valid local API key required", headers={"WWW-Authenticate": "Bearer"})
+
+    @app.get("/v1/models")
+    async def openai_models(request: Request):
+        local_api_auth(request)
+        descriptors, paths = available_models()
+        return {"object": "list", "data": [
+            {"id": item["id"], "object": "model", "created": int(paths[item["id"]].stat().st_mtime),
+             "owned_by": "memflow"}
+            for item in descriptors if item["available"]]}
+
+    @app.post("/v1/chat/completions")
+    async def openai_chat_completions(request: Request):
+        local_api_auth(request)
+        raise HTTPException(400, "chat completions are unavailable: local GPT-2 checkpoints have no chat template; use /v1/completions with an explicit prompt")
+
+    @app.post("/v1/completions")
+    async def openai_completions(body: CompletionRequest, request: Request):
+        local_api_auth(request)
+        if body.stream_options is not None and not body.stream:
+            raise HTTPException(422, "stream_options requires stream=true")
+        descriptors, paths = available_models()
+        model_path = paths.get(body.model)
+        if model_path is None:
+            raise HTTPException(404, f"model {body.model!r} is not an available local checkpoint; see GET /v1/models")
+        descriptor = next(item for item in descriptors if item["id"] == body.model)
+        with state.lock:
+            if state.future is not None and not state.future.done():
+                raise HTTPException(409, "a legacy inference session is running")
+            runtime = EngineConfig.from_mapping({key: value for key, value in state.config.items()
+                                                 if key not in {"model", "telemetry_interval_seconds"}}).to_dict()
+        try:
+            tokens = await asyncio.to_thread(tokenize_for_request, model_path, body.prompt)
+        except Exception as exc:
+            raise HTTPException(422, f"could not tokenize prompt with the local checkpoint: {exc}") from exc
+        stops = [body.stop] if isinstance(body.stop, str) else (body.stop or [])
+        submitted_at = _now()
+        item = InferenceRequest(model_id=body.model, input_tokens=tokens, prompt=body.prompt,
+            request_id=f"cmpl-{uuid.uuid4().hex}", created_at=submitted_at,
+            generation_parameters={"max_new_tokens": body.max_tokens, "temperature": body.temperature,
+                                   "top_k": 0, "top_p": body.top_p, "seed": body.seed,
+                                   "stop": stops, "runtime": runtime})
+        try:
+            with state.lock:
+                state.request_manager.submit(
+                    item, admission_check=lambda candidate: estimate_request(candidate, descriptor, runtime, model_path))
+        except OverflowError as exc:
+            raise HTTPException(429, str(exc)) from exc
+        except ValueError as exc:
+            message = str(exc)
+            raise HTTPException(507 if "capacity" in message else 422, message) from exc
+        created = int(submitted_at)
+
+        def usage(snapshot):
+            completion = snapshot["generated_tokens"]
+            prompt = snapshot["input_token_count"]
+            return {"prompt_tokens": prompt, "completion_tokens": completion,
+                    "total_tokens": prompt + completion}
+
+        def chunk(text, finish_reason=None, usage_value=None):
+            return {"id": item.request_id, "object": "text_completion", "created": created,
+                    "model": body.model, "choices": [{"text": text, "index": 0,
+                    "logprobs": None, "finish_reason": finish_reason}], "usage": usage_value}
+
+        terminal = {"Completed", "Cancelled", "Failed"}
+        if not body.stream:
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        state.request_manager.cancel(item.request_id)
+                        return None
+                    snapshot = state.request_manager.get(item.request_id)
+                    if snapshot["state"] in terminal:
+                        break
+                    await asyncio.sleep(0.05)
+                if snapshot["state"] != "Completed":
+                    message = snapshot["error"] or f"generation {snapshot['state'].lower()}"
+                    status = (507 if snapshot["state"] == "Failed" and
+                              any(word in message.lower() for word in ("memory", "capacity", "resource"))
+                              else 503 if snapshot["state"] == "Failed" else 499)
+                    raise HTTPException(status, message)
+                return chunk(snapshot["generated_text"], snapshot["finish_reason"] or "length", usage(snapshot))
+            except asyncio.CancelledError:
+                state.request_manager.cancel(item.request_id)
+                raise
+
+        async def events():
+            sent = 0
+            hold = max((len(value) for value in stops), default=1) - 1
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    snapshot = state.request_manager.get(item.request_id)
+                    done = snapshot["state"] in terminal
+                    visible = snapshot["generated_text"] if done or not hold else snapshot["generated_text"][:-hold]
+                    if len(visible) > sent:
+                        delta = visible[sent:]
+                        sent = len(visible)
+                        yield f"data: {json.dumps(chunk(delta), ensure_ascii=False)}\n\n"
+                    if done:
+                        if snapshot["state"] == "Completed":
+                            yield f"data: {json.dumps(chunk('', snapshot['finish_reason'] or 'length'), ensure_ascii=False)}\n\n"
+                            if body.stream_options and body.stream_options.get("include_usage"):
+                                usage_chunk = chunk("", usage_value=usage(snapshot))
+                                usage_chunk["choices"] = []
+                                yield f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n"
+                        else:
+                            error = {"error": {"message": snapshot["error"] or f"generation {snapshot['state'].lower()}",
+                                               "type": "server_error"}}
+                            yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+                    await asyncio.sleep(0.05)
+            finally:
+                current = state.request_manager.get(item.request_id)
+                if current and current["state"] not in terminal:
+                    state.request_manager.cancel(item.request_id)
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     def estimate_request(request, descriptor, runtime, model_path):
         import json

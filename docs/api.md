@@ -20,6 +20,73 @@ python -m pip install -e '.[api,gpt2]'
 uvicorn memflow.api.app:app --host 127.0.0.1 --port 8000
 ```
 
+## OpenAI-compatible local completions
+
+The same FastAPI process also serves `GET /v1/models` and `POST /v1/completions`.
+Only complete, locally discovered GPT-2 checkpoints appear in `/v1/models`.
+The default host is localhost in the command above. The API makes no OpenAI
+account or external API call. Optionally set `MEMFLOW_API_KEY` before startup;
+then `/v1/*` requires `Authorization: Bearer <key>`. Keep the key private. The
+MemFlow dashboard and `/api/*` endpoints remain available as before.
+
+```bash
+curl http://127.0.0.1:8000/v1/models
+curl http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local:gpt2","prompt":"Once upon a time","max_tokens":16,"temperature":0.8,"top_p":0.95,"stop":["\n"],"seed":42}'
+curl -N http://127.0.0.1:8000/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"local:gpt2","prompt":"Once upon a time","max_tokens":16,"stream":true,"stream_options":{"include_usage":true}}'
+```
+
+Replace `local:gpt2` with an ID returned by `/v1/models`; a cached `gpt2`
+checkpoint can also appear. If `MEMFLOW_API_KEY` is set, add
+`-H 'Authorization: Bearer YOUR_LOCAL_KEY'` to each curl command.
+
+```python
+import requests
+
+base = "http://127.0.0.1:8000/v1"
+headers = {"Authorization": "Bearer YOUR_LOCAL_KEY"}  # omit if no local key
+model = requests.get(f"{base}/models", headers=headers).json()["data"][0]["id"]
+response = requests.post(f"{base}/completions", headers=headers,
+                         json={"model": model, "prompt": "Once upon a time", "max_tokens": 16})
+response.raise_for_status()
+print(response.json()["choices"][0]["text"])
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="YOUR_LOCAL_KEY")
+# The SDK requires a key string even when MEMFLOW_API_KEY is unset; any string works then.
+model = client.models.list().data[0].id
+result = client.completions.create(model=model, prompt="Once upon a time", max_tokens=16)
+print(result.choices[0].text)
+```
+
+Supported completion fields are `model`, a single string `prompt`,
+`max_tokens` (1–4096), `temperature` (>0–5), `top_p` (>0–1), `stop` (one
+string or up to four strings), `seed`, `stream`, and
+`stream_options: {"include_usage": true}`. Omitted fields use local defaults.
+Responses contain `id`, `object`, Unix `created` timestamp, `model`, one
+choice with `finish_reason` (`length` or `stop`), and token `usage`. Streaming
+uses `text/event-stream` chunks, a final finish-reason chunk, optional final
+usage chunk, and `[DONE]`. Usage counts the actual tokenized prompt and sampled
+tokens, including a token that completes a stop sequence. Stop text is removed
+from the returned completion. Requests use the same admission queue and
+continuous batching scheduler as `/api/requests`. A disconnected client
+cancels its queued or active request.
+
+`POST /v1/chat/completions` returns HTTP 400 for the current GPT-2 models:
+these are plain completion models without an instruction/chat template. Supply
+your own explicit text prompt to `/v1/completions` if appropriate for your
+application. Multi-prompt requests, multiple choices (`n`), token ID input,
+logprobs, penalties, logit bias, tools/functions, JSON response formats,
+embeddings, and the rest of the OpenAI API are unsupported. Unknown request
+fields are rejected with HTTP 422. Missing models return 404, a full queue
+returns 429, and resource or generation failures return an error response.
+
 In another terminal, run the local dashboard:
 
 ```bash
