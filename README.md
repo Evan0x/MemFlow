@@ -101,6 +101,11 @@ See [docs/api.md](docs/api.md) for request schemas, event names, and limits,
 and [docs/release_notes_v0.3.0.md](docs/release_notes_v0.3.0.md) for this
 release's changes.
 
+The React/Vite Console can also be deployed as a static Vercel project. Its
+Demo Mode works with no API configuration; see
+[docs/vercel_deployment.md](docs/vercel_deployment.md) for exact project and
+environment settings.
+
 ## MemFlow Console
 
 The optional local console displays live process and managed cache memory,

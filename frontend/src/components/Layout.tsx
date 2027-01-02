@@ -1,6 +1,6 @@
 import { Suspense, useEffect, useRef, useState } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
-import { Activity, BarChart3, BrainCircuit, ChevronLeft, ChevronRight, GitBranch, Menu, MemoryStick, Play, ServerCog, Settings2, SlidersHorizontal, X } from 'lucide-react'
+import { Activity, BarChart3, BrainCircuit, ChevronLeft, ChevronRight, Code2, GitBranch, Menu, MemoryStick, Play, ServerCog, Settings2, SlidersHorizontal, X } from 'lucide-react'
 import { api } from '../lib/api'
 import { useRuntimeStore } from '../store/useRuntimeStore'
 import { useDemoStore } from '../store/useDemoStore'
@@ -50,6 +50,10 @@ export function Layout() {
 
   useEffect(() => {
     if (mode === 'demo') return
+    if (!api.backendConfigured()) {
+      useRuntimeStore.setState({ connection: 'disconnected', stream: 'disconnected', error: 'Live backend URL is not configured.' })
+      return
+    }
     void refresh()
     const onVisible = () => { if (!document.hidden) { void refresh(); void poll() } }
     const fast = window.setInterval(() => { if (!document.hidden) void poll() }, 2000)
@@ -60,6 +64,10 @@ export function Layout() {
 
   useEffect(() => {
     if (mode === 'demo') return
+    if (!api.backendConfigured()) {
+      useRuntimeStore.setState({ connection: 'disconnected', stream: 'disconnected', error: 'Live backend URL is not configured.' })
+      return
+    }
     let active = true
     let socket: WebSocket | null = null
     let retry: number | undefined
@@ -99,6 +107,7 @@ export function Layout() {
         <button ref={closeButton} className="rounded-md p-2 text-zinc-400 hover:bg-zinc-800 lg:hidden" aria-label="Close menu" onClick={() => { setMobileOpen(false); menuButton.current?.focus() }}><X size={18}/></button>
       </div>
       <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-5" aria-label="Pages">{navigation.map(({ to, label, icon: Icon }) => <NavLink key={to} to={to} end={to === '/'} title={collapsed ? label : undefined} className={({ isActive }) => `flex min-h-10 items-center gap-3 rounded-md px-3 py-2 text-sm transition-colors ${isActive ? 'bg-violet-500/15 text-violet-200' : 'text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100'}`}><Icon size={17} className="shrink-0" aria-hidden="true"/><span className={collapsed ? 'lg:sr-only' : ''}>{label}</span></NavLink>)}</nav>
+      <div className="border-t border-zinc-800 px-3 py-3"><a href="https://github.com/Evan0x/MemFlow" target="_blank" rel="noreferrer" title="MemFlow on GitHub" className="flex min-h-9 items-center gap-3 rounded-md px-3 py-2 text-xs text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"><Code2 size={16} className="shrink-0" aria-hidden="true"/><span className={collapsed ? 'lg:sr-only' : ''}>GitHub repository</span></a></div>
       <button className="hidden h-12 items-center justify-center border-t border-zinc-800 text-zinc-400 hover:text-zinc-100 lg:flex" aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>{collapsed ? <ChevronRight size={16}/> : <ChevronLeft size={16}/>}</button>
     </aside>
     <div className={`min-w-0 transition-[margin] duration-150 ${collapsed ? 'lg:ml-[72px]' : 'lg:ml-64'}`}>
