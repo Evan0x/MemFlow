@@ -3,6 +3,7 @@ import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { Activity, BarChart3, BrainCircuit, ChevronLeft, ChevronRight, GitBranch, Menu, MemoryStick, Play, ServerCog, Settings2, SlidersHorizontal, X } from 'lucide-react'
 import { api } from '../lib/api'
 import { useRuntimeStore } from '../store/useRuntimeStore'
+import { useDemoStore } from '../store/useDemoStore'
 import type { InferenceSession, TelemetryResponse } from '../types/api'
 import { EmptyState, StatusIndicator } from './ui'
 
@@ -25,6 +26,8 @@ export function Layout() {
   const closeButton = useRef<HTMLButtonElement>(null)
   const sidebar = useRef<HTMLElement>(null)
   const location = useLocation()
+  const mode = useDemoStore(state => state.mode)
+  const setMode = useDemoStore(state => state.setMode)
   const { connection, stream, health, session, config, models, error, refresh, poll } = useRuntimeStore()
 
   useEffect(() => { setMobileOpen(false) }, [location.pathname])
@@ -46,15 +49,17 @@ export function Layout() {
   }, [mobileOpen])
 
   useEffect(() => {
+    if (mode === 'demo') return
     void refresh()
     const onVisible = () => { if (!document.hidden) { void refresh(); void poll() } }
     const fast = window.setInterval(() => { if (!document.hidden) void poll() }, 2000)
     const slow = window.setInterval(() => { if (!document.hidden) void refresh() }, 30000)
     document.addEventListener('visibilitychange', onVisible)
     return () => { window.clearInterval(fast); window.clearInterval(slow); document.removeEventListener('visibilitychange', onVisible) }
-  }, [refresh, poll])
+  }, [mode, refresh, poll])
 
   useEffect(() => {
+    if (mode === 'demo') return
     let active = true
     let socket: WebSocket | null = null
     let retry: number | undefined
@@ -81,7 +86,7 @@ export function Layout() {
     }
     connect()
     return () => { active = false; if (retry !== undefined) window.clearTimeout(retry); socket?.close() }
-  }, [])
+  }, [mode])
 
   const selectedModel = session?.model_id || String(config?.config.model || models?.models.find(model => model.available)?.id || 'Unavailable')
   const status = health?.status || session?.status || 'idle'
@@ -99,11 +104,37 @@ export function Layout() {
     <div className={`min-w-0 transition-[margin] duration-150 ${collapsed ? 'lg:ml-[72px]' : 'lg:ml-64'}`}>
       <header className="sticky top-0 z-20 flex min-h-16 items-center justify-between gap-3 border-b border-zinc-800 bg-[#09090b]/95 px-4 backdrop-blur sm:px-8">
         <div className="flex min-w-0 items-center gap-3"><button ref={menuButton} className="rounded-md p-2 text-zinc-300 hover:bg-zinc-800 lg:hidden" aria-label="Open menu" aria-expanded={mobileOpen} onClick={() => setMobileOpen(true)}><Menu size={19}/></button><span className="truncate text-sm font-medium text-zinc-200">MemFlow Console</span></div>
-        <div className="flex items-center gap-3 sm:gap-5"><span className="hidden max-w-40 truncate text-xs text-zinc-400 sm:block" title={selectedModel}>{selectedModel}</span><span className="hidden text-xs text-zinc-400 md:block">{String(session?.runtime.resolved_device || session?.runtime.device || config?.config.device || 'cpu').toUpperCase()}</span><StatusIndicator status={connection === 'connected' ? status === 'running' ? 'busy' : 'online' : 'offline'} label={connection === 'checking' ? 'Connecting' : connection === 'connected' ? status : 'Disconnected'}/><span className="hidden text-xs text-zinc-400 xl:inline">Stream: {stream}</span></div>
+        <div className="flex items-center gap-3 sm:gap-5"><div className="flex rounded-md border border-zinc-800 p-0.5 text-[11px]" role="group" aria-label="Telemetry mode"><button onClick={() => setMode('demo')} aria-pressed={mode === 'demo'} className={`rounded px-2.5 py-1.5 ${mode === 'demo' ? 'bg-violet-500/20 text-violet-200' : 'text-zinc-500 hover:text-zinc-200'}`}>Demo</button><button onClick={() => setMode('live')} aria-pressed={mode === 'live'} className={`rounded px-2.5 py-1.5 ${mode === 'live' ? 'bg-emerald-500/20 text-emerald-200' : 'text-zinc-500 hover:text-zinc-200'}`}>Live</button></div><span className="hidden max-w-40 truncate text-xs text-zinc-400 sm:block" title={selectedModel}>{selectedModel}</span>{mode === 'live' && <><span className="hidden text-xs text-zinc-400 md:block">{String(session?.runtime.resolved_device || session?.runtime.device || config?.config.device || 'cpu').toUpperCase()}</span><StatusIndicator status={connection === 'connected' ? status === 'running' ? 'busy' : 'online' : 'offline'} label={connection === 'checking' ? 'Connecting' : connection === 'connected' ? status : 'Disconnected'}/><span className="hidden text-xs text-zinc-400 xl:inline">Stream: {stream}</span></>}</div>
       </header>
-      {connection === 'disconnected' && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-5 py-3 text-xs text-amber-200 sm:px-8"><span>Backend unavailable{error ? `: ${error}` : '.'} Displayed values are from the last received sample.</span><button className="rounded border border-amber-400/40 px-2 py-1 hover:bg-amber-400/10" onClick={() => void refresh()}>Retry connection</button></div>}
+      {mode === 'demo' && <DemoPlayback/>}
+      {mode === 'live' && connection === 'disconnected' && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/30 bg-amber-500/10 px-5 py-3 text-xs text-amber-200 sm:px-8"><span>Backend unavailable{error ? `: ${error}` : '.'} Recorded Demo Mode is available offline.</span><div className="flex gap-2"><button className="rounded border border-amber-400/40 px-2 py-1 hover:bg-amber-400/10" onClick={() => void refresh()}>Retry connection</button><button className="rounded bg-amber-300/15 px-2 py-1 text-amber-100" onClick={() => setMode('demo')}>Switch to Demo</button></div></div>}
       {connection === 'connected' && stream === 'disconnected' && <div role="status" className="border-b border-zinc-800 bg-zinc-900 px-5 py-2 text-xs text-zinc-300 sm:px-8">Live stream interrupted. REST polling continues while reconnection is attempted.</div>}
       <main id="main-content" tabIndex={-1}><Suspense fallback={<div className="p-8"><EmptyState loading title="Loading page" description="Loading console components."/></div>}><Outlet/></Suspense></main>
     </div>
   </div>
+}
+
+function DemoPlayback() {
+  const state = useDemoStore()
+  useEffect(() => { void state.loadCatalog() }, [])
+  useEffect(() => {
+    if (!state.playing || !state.recording) return
+    const timer = window.setInterval(state.advance, Math.max(80, 500 / state.speed))
+    return () => window.clearInterval(timer)
+  }, [state.playing, state.recording, state.speed, state.advance])
+  const current = state.scenarios.find(item => item.id === state.scenarioId)
+  const total = state.recording?.samples.length || 0
+  const progress = total > 1 ? state.sampleIndex / (total - 1) : 0
+  return <section className="border-b border-violet-500/25 bg-violet-500/[0.06] px-5 py-3 sm:px-8" aria-label="Recorded demonstration controls">
+    <div className="flex flex-wrap items-center gap-3">
+      <span className="rounded bg-violet-400/15 px-2 py-1 text-[10px] font-semibold tracking-wide text-violet-200">RECORDED DATA</span>
+      <label className="text-xs text-zinc-400">Scenario <select aria-label="Demonstration scenario" value={state.scenarioId} onChange={event => void state.selectScenario(event.target.value)} className="ml-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-200">{state.scenarios.map(item => <option key={item.id} value={item.id} disabled={!item.available}>{item.title}{item.available ? '' : ' · unavailable'}</option>)}</select></label>
+      <div className="flex items-center gap-1"><button disabled={!total} onClick={() => state.setPlaying(!state.playing)} className="rounded border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-200 disabled:opacity-40">{state.playing ? 'Pause' : 'Play'}</button><button disabled={!total} onClick={() => { state.setPlaying(false); state.setIndex(0) }} className="rounded border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-300 disabled:opacity-40">Restart</button></div>
+      <label className="text-[11px] text-zinc-500">Speed <select value={state.speed} onChange={event => state.setSpeed(Number(event.target.value))} className="ml-1 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-1 text-xs text-zinc-300"><option value={0.5}>0.5×</option><option value={1}>1×</option><option value={2}>2×</option><option value={4}>4×</option></select></label>
+      <span className="ml-auto text-[10px] text-zinc-500">{state.recording ? `${state.sampleIndex + 1} / ${total} samples` : state.catalogLoading ? 'Loading local recordings…' : 'No recording selected'}</span>
+    </div>
+    <input aria-label="Recorded timeline position" className="mt-2 h-1.5 w-full cursor-pointer accent-violet-400" type="range" min={0} max={Math.max(0, total - 1)} value={state.sampleIndex} disabled={!total} onChange={event => { state.setPlaying(false); state.setIndex(Number(event.target.value)) }}/>
+    <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-1 text-[11px] text-zinc-500"><span className="max-w-3xl">{state.catalogError || state.recordingError || current?.description || 'Recorded local inference telemetry.'}</span><span>{current?.metadata?.model || 'Model unavailable'} · {current?.metadata?.recorded_at ? new Date(current.metadata.recorded_at).toLocaleString() : 'date unavailable'} · {String(current?.metadata?.hardware?.platform || 'hardware metadata unavailable')}</span></div>
+    {current?.concepts.length ? <p className="mt-1 text-[10px] text-zinc-600">Concepts: {current.concepts.join(' · ')}. Replay controls and serving actions are read-only while this recording is active.</p> : null}
+  </section>
 }

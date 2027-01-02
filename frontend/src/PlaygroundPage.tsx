@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom'
 import { Panel, EmptyState, MetricCard } from './components/ui'
 import { api } from './lib/api'
 import { useRuntimeStore } from './store/useRuntimeStore'
+import { useDemoStore } from './store/useDemoStore'
 import type { ConfigCapabilitiesResponse, InferenceRuntime, InferenceStart, InferenceSession, ModelDescriptor } from './types/api'
 
 const control = 'control mono disabled:cursor-not-allowed disabled:opacity-50'
@@ -29,6 +30,7 @@ function download(name: string, content: string, type: string) {
 }
 
 export function PlaygroundPage() {
+  const demoMode = useDemoStore(state => state.mode === 'demo')
   const { connection, health, models, system, config, telemetry, session, startPending, startInference, stopInference } = useRuntimeStore()
   const [caps, setCaps] = useState<ConfigCapabilitiesResponse | null>(null)
   const [prompt, setPrompt] = useState(session?.prompt || 'MemFlow is')
@@ -50,7 +52,7 @@ export function PlaygroundPage() {
   const [now, setNow] = useState(Date.now() / 1000)
   const initialized = useRef(Boolean(session))
 
-  useEffect(() => { api.configCapabilities().then(setCaps).catch(() => setCaps(null)) }, [])
+  useEffect(() => { if (demoMode) { setCaps(null); return }; api.configCapabilities().then(setCaps).catch(() => setCaps(null)) }, [demoMode])
   useEffect(() => {
     if (initialized.current || !config) return
     const value = config.config
@@ -72,7 +74,7 @@ export function PlaygroundPage() {
 
   const selected = models?.models.find(item => item.id === modelId)
   const active = health?.status === 'running' || health?.status === 'cancelling' || session?.status === 'running' || session?.status === 'cancelling'
-  const locked = active || startPending
+  const locked = active || startPending || demoMode
   const canStart = connection === 'connected' && Boolean(selected?.available) && Boolean(caps) && Boolean(config) && prompt.trim().length > 0 && !locked && (device !== 'mps' || (system?.system.device_backends as Record<string, boolean> | undefined)?.mps === true)
   const sameSessionMetrics = connection === 'connected' && telemetry?.session_id === session?.session_id ? telemetry?.metrics : undefined
   const metric = (key: string) => { const value = sameSessionMetrics?.[key]; return value?.available ? value.value : null }
@@ -118,7 +120,7 @@ export function PlaygroundPage() {
   const exportName = `memflow-${session?.session_id.slice(0, 8) || 'session'}`
 
   return <div className="mx-auto max-w-[1700px] space-y-5 p-5 sm:p-8">
-    <div><p className="text-xs font-medium uppercase tracking-[0.18em] text-violet-400">Local inference experiment</p><h1 className="mt-2 text-2xl font-semibold tracking-tight">Inference Playground</h1><p className="mt-2 text-sm text-zinc-500">Run the local MemFlow engine and inspect generation, memory, and scheduling as they occur.</p></div>
+    <div><p className="text-xs font-medium uppercase tracking-[0.18em] text-violet-400">Local inference experiment</p><h1 className="mt-2 text-2xl font-semibold tracking-tight">Inference Playground</h1><p className="mt-2 text-sm text-zinc-500">{demoMode ? 'Generation controls are disabled during recorded playback. Use the timeline to inspect measured serving telemetry.' : 'Run the local MemFlow engine and inspect generation, memory, and scheduling as they occur.'}</p></div>
     {connection !== 'connected' && <p role="alert" className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">Backend disconnected. Generation controls are unavailable; the last displayed output is retained.</p>}
     <div className="grid gap-5 xl:grid-cols-[minmax(360px,0.85fr)_minmax(0,1.4fr)]">
       <div className="space-y-5">

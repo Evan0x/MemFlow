@@ -122,6 +122,13 @@ Override bind addresses with `MEMFLOW_API_HOST` and `MEMFLOW_FRONTEND_HOST`,
 and ports with `MEMFLOW_API_PORT` and `MEMFLOW_FRONTEND_PORT`. To build the
 production frontend, run `cd frontend && npm run build`.
 
+The Console opens in offline **Demo Mode** with replay controls for verified
+local inference recordings and the existing measured benchmark artifacts. Switch
+to **Live Mode** to connect to FastAPI. Record new sessions with
+`scripts/record_demo.py`; details, privacy filtering, available scenarios, and
+limitations are in [docs/demo_mode.md](docs/demo_mode.md). GPT-2-tiny is a
+random-weight infrastructure fixture, not an instruction-tuned chat model.
+
 ## Production readiness and public demo
 
 Copy `.env.example` to `.env` and set the values for the deployment. The shell

@@ -4,7 +4,7 @@ import type { ConfigResponse, EngineResponse, ExecutionResponse, InferenceSessio
 
 type Connection = 'connected' | 'disconnected' | 'checking'
 type Stream = 'connecting' | 'connected' | 'disconnected'
-interface RuntimeState {
+export interface RuntimeState {
   connection: Connection; stream: Stream; error: string | null; health: StatusResponse | null; system: SystemResponse | null
   models: ModelsResponse | null; config: ConfigResponse | null; telemetry: TelemetryResponse | null
   session: InferenceSession | null; startPending: boolean; engine: EngineResponse | null
@@ -17,7 +17,7 @@ interface RuntimeState {
 let refreshPending = false
 let pollPending = false
 
-export const useRuntimeStore = create<RuntimeState>((set, get) => ({
+const liveRuntimeStore = create<RuntimeState>((set, get) => ({
   connection: 'checking', stream: 'connecting', error: null, health: null, system: null, models: null, config: null, telemetry: null, execution: null, session: null, startPending: false, engine: null, history: [],
   refresh: async () => {
     if (refreshPending) return
@@ -85,3 +85,25 @@ export const useRuntimeStore = create<RuntimeState>((set, get) => ({
   },
   updateConfig: async (config) => { const response = await api.updateConfig(config); set({ config: response }) },
 }))
+
+// The live store remains the sole destination for backend responses. The hook
+// only projects an independently loaded recording while Demo Mode is selected.
+// This keeps replay data out of WebSocket/API state and vice versa.
+import { useDemoStore } from './useDemoStore'
+type RuntimeSelector<T> = (state: RuntimeState) => T
+type RuntimeHook = {
+  <T = RuntimeState>(selector?: RuntimeSelector<T>): T
+  getState: typeof liveRuntimeStore.getState
+  setState: typeof liveRuntimeStore.setState
+  subscribe: typeof liveRuntimeStore.subscribe
+}
+export const useRuntimeStore: RuntimeHook = Object.assign(
+  <T = RuntimeState>(selector?: RuntimeSelector<T>) => {
+    const select = selector || ((state: RuntimeState) => state as unknown as T)
+    const live = liveRuntimeStore(select)
+    const demo = useDemoStore(state => state.mode === 'demo')
+    const snapshot = useDemoStore(state => state.snapshot)
+    return demo ? select({ ...liveRuntimeStore.getState(), ...snapshot }) : live
+  },
+  { getState: liveRuntimeStore.getState, setState: liveRuntimeStore.setState, subscribe: liveRuntimeStore.subscribe },
+)

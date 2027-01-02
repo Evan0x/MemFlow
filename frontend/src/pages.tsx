@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom'
 import { Activity, Boxes, Database, Gauge, HardDrive, MemoryStick, Zap } from 'lucide-react'
 import { Area, AreaChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { useRuntimeStore } from './store/useRuntimeStore'
+import { useDemoStore } from './store/useDemoStore'
 import { EmptyState, MetricCard, Panel, StatusIndicator } from './components/ui'
 import { api } from './lib/api'
 import type { InferenceRequestRecord, RequestListResponse } from './types/api'
@@ -22,16 +23,18 @@ export function Overview() {
 }
 
 function RequestQueuePanel() {
+  const demoMode = useDemoStore(state => state.mode === 'demo')
   const [queue, setQueue] = useState<RequestListResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [cancelling, setCancelling] = useState<string | null>(null)
   useEffect(() => {
+    if (demoMode) { setError('Request history is only available at recorded sample positions in Serving Overview.'); return }
     let alive = true
     const refresh = () => { void api.requests().then(value => { if (alive) { setQueue(value); setError(null) } }).catch(reason => { if (alive) setError(reason instanceof Error ? reason.message : 'Request queue unavailable') }) }
     refresh()
     const interval = window.setInterval(refresh, 1500)
     return () => { alive = false; window.clearInterval(interval) }
-  }, [])
+  }, [demoMode])
   const cancel = async (requestId: string) => {
     setCancelling(requestId)
     try { await api.cancelRequest(requestId); setQueue(await api.requests()) }

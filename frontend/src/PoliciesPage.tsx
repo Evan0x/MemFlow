@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Download, RotateCcw, Upload } from 'lucide-react'
 import { api } from './lib/api'
 import { useRuntimeStore } from './store/useRuntimeStore'
+import { useDemoStore } from './store/useDemoStore'
 import type { BenchmarkResult, BenchmarksResponse, ConfigCapabilitiesResponse, ConfigFieldCapability } from './types/api'
 import { EmptyState, Panel } from './components/ui'
 
@@ -66,6 +67,7 @@ function downloadJson(name: string, value: unknown) {
 }
 
 export function PoliciesPage() {
+  const demoMode = useDemoStore(state => state.mode === 'demo')
   const { config, health, connection, updateConfig } = useRuntimeStore()
   const [capabilities, setCapabilities] = useState<ConfigCapabilitiesResponse | null>(null)
   const [benchmarks, setBenchmarks] = useState<BenchmarksResponse | null>(null)
@@ -76,6 +78,7 @@ export function PoliciesPage() {
   const [loadError, setLoadError] = useState('')
   const fileInput = useRef<HTMLInputElement>(null)
   useEffect(() => {
+    if (demoMode) { setLoadError('Policy editing is disabled during recorded playback.'); return }
     let alive = true
     Promise.allSettled([api.configCapabilities(), api.benchmarks()]).then(([caps, data]) => {
       if (!alive) return
@@ -84,7 +87,7 @@ export function PoliciesPage() {
       if (data.status === 'fulfilled') setBenchmarks(data.value)
     })
     return () => { alive = false }
-  }, [])
+  }, [demoMode])
   useEffect(() => { if (!dirty && config) setDraft({ ...config.config }) }, [config, dirty])
 
   const active = config?.config || {}
@@ -92,7 +95,7 @@ export function PoliciesPage() {
   const { errors, payload } = useMemo(() => validate(draft, fields), [draft, fields])
   const hasErrors = Object.keys(errors).length > 0
   const running = health?.status === 'running' || health?.status === 'cancelling'
-  const blocked = connection !== 'connected' || running || saving || !capabilities || !config
+  const blocked = demoMode || connection !== 'connected' || running || saving || !capabilities || !config
   const setField = (key: string, value: unknown) => { setDraft(previous => ({ ...previous, [key]: value })); setDirty(true); setMessage('') }
   const reset = () => { setDraft({ ...active }); setDirty(false); setMessage('Draft reset to saved backend configuration.') }
   const apply = async () => {

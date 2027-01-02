@@ -3,6 +3,7 @@ import { AlertTriangle, Download, RefreshCw, Upload } from 'lucide-react'
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Legend, Line, LineChart, ResponsiveContainer, Scatter, ScatterChart, Tooltip, XAxis, YAxis } from 'recharts'
 import { Panel, EmptyState } from './components/ui'
 import { api } from './lib/api'
+import { useDemoStore } from './store/useDemoStore'
 import { comparisonWarnings, exportSelectedCsv, exportSelectedJson, importBenchmarkFile, normalizeDatasets } from './lib/benchmarkAnalytics'
 import type { AnalyticsRun } from './lib/benchmarkAnalytics'
 import type { BenchmarkDataset, BenchmarksResponse } from './types/api'
@@ -34,6 +35,7 @@ function download(name: string, data: string, type: string) {
 }
 
 export function BenchmarksPage() {
+  const mode = useDemoStore(state => state.mode)
   const [response, setResponse] = useState<BenchmarksResponse | null>(null)
   const [imports, setImports] = useState<BenchmarkDataset[]>([])
   const [loading, setLoading] = useState(true)
@@ -48,7 +50,9 @@ export function BenchmarksPage() {
   const refresh = async (initial = false) => {
     setLoading(true); setError('')
     try {
-      const next = await api.benchmarks()
+      const next = mode === 'demo'
+        ? await fetch('/demo/benchmarks.v1.json').then(async response => { if (!response.ok) throw new Error(`Recorded benchmark bundle returned HTTP ${response.status}`); return response.json() as Promise<BenchmarksResponse> })
+        : await api.benchmarks()
       setResponse(next)
       if (initial && next.datasets?.length) {
         const preferred = next.datasets.filter(item => item.source === 'benchmark-results-after')
@@ -59,7 +63,7 @@ export function BenchmarksPage() {
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Unable to load benchmark results.') }
     finally { setLoading(false) }
   }
-  useEffect(() => { void refresh(true) }, [])
+  useEffect(() => { void refresh(true) }, [mode])
 
   const datasets = useMemo(() => [...(response?.datasets || []), ...imports], [response, imports])
   const allRuns = useMemo(() => normalizeDatasets(datasets), [datasets])
@@ -99,7 +103,7 @@ export function BenchmarksPage() {
   }
 
   return <div className="mx-auto max-w-[1800px] space-y-5 p-5 sm:p-8">
-    <div className="flex flex-wrap items-start justify-between gap-4"><div><p className="text-xs font-medium uppercase tracking-[0.18em] text-violet-400">Measured experiments</p><h1 className="mt-2 text-2xl font-semibold tracking-tight">Benchmarks</h1><p className="mt-2 max-w-3xl text-sm text-zinc-500">Analyze recorded runs by their actual conditions. Import historical JSON or CSV locally; this page never launches a workload.</p></div><div className="flex flex-wrap gap-2"><Button icon={RefreshCw} label="Reload local artifacts" onClick={() => void refresh()} /><Button icon={Upload} label="Import JSON / CSV" onClick={() => fileInput.current?.click()} /><input ref={fileInput} type="file" accept=".json,.csv,application/json,text/csv" className="hidden" onChange={event => void importFile(event.target.files?.[0])} /><Button icon={Download} label="Export JSON" disabled={!selectedRuns.length} onClick={() => download('memflow-selected-benchmarks.json', exportSelectedJson(selectedRuns), 'application/json')} /><Button icon={Download} label="Export CSV" disabled={!selectedRuns.length} onClick={() => download('memflow-selected-benchmarks.csv', exportSelectedCsv(selectedRuns), 'text/csv')} /></div></div>
+    <div className="flex flex-wrap items-start justify-between gap-4"><div><p className="text-xs font-medium uppercase tracking-[0.18em] text-violet-400">Measured experiments</p><h1 className="mt-2 text-2xl font-semibold tracking-tight">Benchmarks</h1><p className="mt-2 max-w-3xl text-sm text-zinc-500">{mode === 'demo' ? 'Actual measured v0.3.0 benchmark artifacts bundled for offline viewing.' : 'Analyze recorded runs by their actual conditions. Import historical JSON or CSV locally; this page never launches a workload.'}</p></div><div className="flex flex-wrap gap-2"><Button icon={RefreshCw} label="Reload local artifacts" onClick={() => void refresh()} /><Button icon={Upload} label="Import JSON / CSV" onClick={() => fileInput.current?.click()} /><input ref={fileInput} type="file" accept=".json,.csv,application/json,text/csv" className="hidden" onChange={event => void importFile(event.target.files?.[0])} /><Button icon={Download} label="Export JSON" disabled={!selectedRuns.length} onClick={() => download('memflow-selected-benchmarks.json', exportSelectedJson(selectedRuns), 'application/json')} /><Button icon={Download} label="Export CSV" disabled={!selectedRuns.length} onClick={() => download('memflow-selected-benchmarks.csv', exportSelectedCsv(selectedRuns), 'text/csv')} /></div></div>
     {error && <p role="alert" className="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-300">{error}</p>}{notice && <p role="status" className="text-xs text-emerald-400">{notice}</p>}
     <ServingWorkloadBenchmarks datasets={datasets}/>
     {!datasets.length ? <Panel title="Benchmark artifacts">{loading ? <EmptyState title="Loading results" description="Reading local benchmark files through the API." loading /> : <EmptyState title="No benchmark data available" description={response?.reason || 'Run the existing CLI benchmark suite or import a valid historical results.json or results.csv file.'} />}</Panel> : <>
