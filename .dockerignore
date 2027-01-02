@@ -1,0 +1,53 @@
+# VCS and editor state
+.git
+.github
+.idea
+.vscode
+.DS_Store
+
+# Python environments, caches, and generated package output
+.venv
+venv
+env
+__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+build
+dist
+site
+
+# Local credentials and environment files
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.secret
+secrets
+
+# Model checkpoints, caches, and tensor storage; mount/download at runtime
+models
+checkpoints
+tensor-storage
+.cache
+
+# Frontend build and dependency artifacts
+frontend/node_modules
+frontend/dist
+frontend/.vite
+frontend/coverage
+
+# Local benchmark output, captures, and session artifacts
+benchmark-results
+benchmark-results-*
+results
+captures
+*.mp4
+*.mov
+*.webm
+*.jsonl

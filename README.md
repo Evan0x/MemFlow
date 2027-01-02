@@ -147,6 +147,14 @@ PyTorch workspaces, and allocator behavior can exceed managed-memory accounting.
 See [docs/security_and_deployment.md](docs/security_and_deployment.md) for
 limits, the manual smoke commands, and known deployment blockers.
 
+## Docker
+
+The Linux CPU backend image, approved startup-only model download, health
+checks, and local frontend/backend Compose workflow are documented in
+[docs/container.md](docs/container.md). Build with `docker build -t memflow-api:local .`
+and start the local stack with `docker compose up --build`. Model checkpoints
+are mounted or downloaded at startup and are never copied into the image.
+
 Generation needs a complete local GPT-2 safetensors checkpoint in
 `models/<name>/` or the Hugging Face cache. The console lists missing models as
 unavailable and does not download weights. Place benchmark artifacts in the

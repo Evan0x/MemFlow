@@ -1,0 +1,60 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${MEMFLOW_API_PORT:-7860}:${PORT:-7860}"
+    environment:
+      PORT: "${PORT:-7860}"
+      PUBLIC_DEMO_MODE: "${PUBLIC_DEMO_MODE:-false}"
+      MEMFLOW_COOKIE_SECURE: "${MEMFLOW_COOKIE_SECURE:-false}"
+      MEMFLOW_CORS_ORIGINS: "${MEMFLOW_CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}"
+      MEMFLOW_MODEL_DIR: /models
+      MEMFLOW_DOWNLOAD_MODEL_IDS: "${MEMFLOW_DOWNLOAD_MODEL_IDS:-}"
+      MEMFLOW_GPT2_REVISION: "${MEMFLOW_GPT2_REVISION:-main}"
+      MEMFLOW_APPROVED_MODEL_IDS: "${MEMFLOW_APPROVED_MODEL_IDS:-gpt2,local:gpt2,local:gpt2-tiny}"
+      MEMFLOW_API_KEY: "${MEMFLOW_API_KEY:-}"
+      MEMFLOW_MAX_QUEUE_CAPACITY: "${MEMFLOW_MAX_QUEUE_CAPACITY:-16}"
+      MEMFLOW_MAX_CONCURRENT_SESSIONS: "${MEMFLOW_MAX_CONCURRENT_SESSIONS:-2}"
+      MEMFLOW_MAX_BATCH_SIZE: "${MEMFLOW_MAX_BATCH_SIZE:-2}"
+      MEMFLOW_RATE_LIMIT_REQUESTS: "${MEMFLOW_RATE_LIMIT_REQUESTS:-300}"
+      MEMFLOW_RATE_LIMIT_WINDOW_SECONDS: "${MEMFLOW_RATE_LIMIT_WINDOW_SECONDS:-60}"
+      MEMFLOW_MAX_PROMPT_CHARS: "${MEMFLOW_MAX_PROMPT_CHARS:-100000}"
+      MEMFLOW_MAX_PROMPT_TOKENS: "${MEMFLOW_MAX_PROMPT_TOKENS:-32768}"
+      MEMFLOW_MAX_GENERATED_TOKENS: "${MEMFLOW_MAX_GENERATED_TOKENS:-4096}"
+      MEMFLOW_REQUEST_TIMEOUT_SECONDS: "${MEMFLOW_REQUEST_TIMEOUT_SECONDS:-900}"
+      MEMFLOW_GLOBAL_MEMORY_BYTES: "${MEMFLOW_GLOBAL_MEMORY_BYTES:-536870912}"
+      HF_HOME: /data/huggingface
+      HF_HUB_CACHE: /data/huggingface/hub
+      TORCH_HOME: /data/torch
+      TMPDIR: /tmp/memflow
+    volumes:
+      - model-checkpoints:/models
+      - huggingface-cache:/data/huggingface
+      - torch-cache:/data/torch
+    init: true
+    stop_grace_period: 40s
+
+  frontend:
+    image: node:22-alpine
+    working_dir: /workspace/frontend
+    command: >-
+      sh -c "npm ci && npm run dev -- --host 0.0.0.0
+      --port ${MEMFLOW_FRONTEND_PORT:-5173} --strictPort"
+    environment:
+      VITE_MEMFLOW_API_URL: "${VITE_MEMFLOW_API_URL:-http://localhost:${MEMFLOW_API_PORT:-7860}}"
+    ports:
+      - "${MEMFLOW_FRONTEND_PORT:-5173}:${MEMFLOW_FRONTEND_PORT:-5173}"
+    volumes:
+      - ./frontend:/workspace/frontend
+      - frontend-node-modules:/workspace/frontend/node_modules
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  model-checkpoints:
+  huggingface-cache:
+  torch-cache:
+  frontend-node-modules:
