@@ -13,6 +13,8 @@ build/
 # Local secrets and configuration
 .env
 .env.*
+!.env.example
+!frontend/.env.example
 *.env
 *.pem
 *.secret

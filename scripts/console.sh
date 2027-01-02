@@ -14,6 +14,8 @@ fi
 
 api_port="${MEMFLOW_API_PORT:-8000}"
 frontend_port="${MEMFLOW_FRONTEND_PORT:-5173}"
+api_host="${MEMFLOW_API_HOST:-127.0.0.1}"
+frontend_host="${MEMFLOW_FRONTEND_HOST:-127.0.0.1}"
 if [[ ! "${api_port}" =~ ^[0-9]+$ || ! "${frontend_port}" =~ ^[0-9]+$ ]]; then
   echo "MEMFLOW_API_PORT and MEMFLOW_FRONTEND_PORT must be numeric." >&2
   exit 1
@@ -28,9 +30,10 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 cd "${project_dir}"
-"${python_bin}" -m uvicorn memflow.api.app:app --host 127.0.0.1 --port "${api_port}" &
+export MEMFLOW_CORS_ORIGINS="${MEMFLOW_CORS_ORIGINS:-http://${frontend_host}:${frontend_port}}"
+export VITE_MEMFLOW_API_URL="${VITE_MEMFLOW_API_URL:-http://${api_host}:${api_port}}"
+"${python_bin}" -m uvicorn memflow.api.app:app --host "${api_host}" --port "${api_port}" &
 api_pid=$!
-export VITE_MEMFLOW_API_URL="http://127.0.0.1:${api_port}"
-echo "MemFlow Console: http://127.0.0.1:${frontend_port}"
+echo "MemFlow Console: http://${frontend_host}:${frontend_port}"
 cd frontend
-npm run dev -- --host 127.0.0.1 --port "${frontend_port}" --strictPort
+npm run dev -- --host "${frontend_host}" --port "${frontend_port}" --strictPort

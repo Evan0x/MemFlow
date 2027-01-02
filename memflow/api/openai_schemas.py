@@ -31,6 +31,6 @@ class CompletionRequest(BaseModel):
         if value is None:
             return value
         items = [value] if isinstance(value, str) else value
-        if not 1 <= len(items) <= 4 or any(not item for item in items):
-            raise ValueError("stop must contain 1 to 4 non-empty strings")
+        if not 1 <= len(items) <= 4 or any(not item or len(item) > 256 for item in items):
+            raise ValueError("stop must contain 1 to 4 non-empty strings of at most 256 characters")
         return value

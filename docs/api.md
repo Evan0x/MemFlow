@@ -87,16 +87,16 @@ embeddings, and the rest of the OpenAI API are unsupported. Unknown request
 fields are rejected with HTTP 422. Missing models return 404, a full queue
 returns 429, and resource or generation failures return an error response.
 
-In another terminal, run the local dashboard:
+For the local dashboard, prefer the repository launcher (after `npm ci`):
 
 ```bash
-cd frontend
-npm ci
-npm run dev
+bash scripts/console.sh
 ```
 
-The dashboard uses `http://127.0.0.1:8000` by default. Set
-`VITE_MEMFLOW_API_URL` for a different local API address.
+The console launcher sets `VITE_MEMFLOW_API_URL` from `MEMFLOW_API_HOST` and
+`MEMFLOW_API_PORT`; production builds can use a same-origin API with the value
+left empty. Configure `MEMFLOW_CORS_ORIGINS` to the exact frontend origin when
+serving across origins. See [security_and_deployment.md](security_and_deployment.md).
 
 The Console's **Serving Overview** page reads the request queue, scheduler
 telemetry, per-model allocations, batch counters, and physical KV block mappings
@@ -166,8 +166,8 @@ and optional runtime configuration as `/api/inference/start`. The server
 tokenizes through the selected locally available checkpoint before admission;
 the request record retains the actual input token IDs. Queue capacity limits
 waiting requests (active sessions are separate), is configurable through
-`MEMFLOW_MAX_QUEUE_CAPACITY`, and defaults to 16. A full queue returns HTTP
-429. Missing checkpoints and requests over the model context return HTTP 404
+`MEMFLOW_MAX_QUEUE_CAPACITY`, and defaults to 16 locally (8 in public demo mode). A full queue returns
+HTTP 429. Missing checkpoints and requests over the model context return HTTP 404
 and 422 respectively. Requests whose projected KV history (when enabled) or
 conservative one-layer activation workspace exceed the configured capacity
 are rejected before enqueueing. Active estimates are also checked against the

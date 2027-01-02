@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import logging
 import os
+import hmac
 import platform
 import secrets
 import time
@@ -11,8 +13,10 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
-from threading import Event, Lock, RLock
+from threading import Event, Lock, RLock, Timer
 from typing import Optional
+
+from .settings import ApiSettings
 
 import psutil
 from ..device import DeviceBackend, mps_available
@@ -58,6 +62,9 @@ class _State:
         self.batching_engine = None
         self.model_registry = None
         self.model_manager = None
+        self.request_owners = {}
+        self.closed = False
+        self.timeout_timer = None
 
 
 def _now():
@@ -76,6 +83,10 @@ def create_app(max_queue_capacity=None):
     except ImportError as exc:
         raise ImportError("API dependencies unavailable; install with: python -m pip install -e '.[api]'") from exc
     state = _State()
+    settings = ApiSettings.from_env()
+    logger = logging.getLogger("memflow.api")
+    rate_windows = {}
+    rate_lock = Lock()
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -92,13 +103,58 @@ def create_app(max_queue_capacity=None):
             await asyncio.to_thread(state.executor.shutdown, wait=True, cancel_futures=True)
             if state.model_manager is not None:
                 await asyncio.to_thread(state.model_manager.close)
+            state.closed = True
 
     app = FastAPI(title="MemFlow API", version="0.3.0", lifespan=lifespan)
-    app.add_middleware(CORSMiddleware, allow_origins=["http://localhost", "http://127.0.0.1"],
-                       allow_origin_regex=r"http://(localhost|127\.0\.0\.1)(:\d+)?",
-                       allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+    app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
+                       allow_credentials=True, allow_methods=["GET", "POST", "OPTIONS"],
+                       allow_headers=["Authorization", "Content-Type", "X-Request-ID"])
+
+    @app.middleware("http")
+    async def request_guard(request, call_next):
+        started = time.perf_counter()
+        owner = request.cookies.get("memflow_owner")
+        if not owner or len(owner) > 64:
+            owner = secrets.token_urlsafe(32)
+        request.state.owner_id = owner
+        limited_paths = {"/api/requests", "/api/inference/start", "/v1/completions", "/v1/chat/completions"}
+        try:
+            content_length = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            content_length = 1_000_001
+        if content_length > 1_000_000:
+            from fastapi.responses import JSONResponse
+            return JSONResponse({"detail": "request body exceeds 1000000 byte limit"}, status_code=413)
+        if request.method == "POST" and request.url.path in limited_paths:
+            client = request.client.host if request.client else "unknown"
+            key = client
+            now = time.monotonic()
+            with rate_lock:
+                current = rate_windows.get(key)
+                if current is None or now - current[0] >= settings.rate_limit_window_seconds:
+                    current = (now, 0)
+                if current[1] >= settings.rate_limit_requests:
+                    from fastapi.responses import JSONResponse
+                    retry = max(1, int(settings.rate_limit_window_seconds - (now-current[0])))
+                    response = JSONResponse({"detail": "request rate limit exceeded"}, status_code=429,
+                                            headers={"Retry-After": str(retry)})
+                    response.set_cookie("memflow_owner", owner, httponly=True, samesite="strict", secure=settings.cookie_secure or request.url.scheme == "https", max_age=86400, path="/")
+                    return response
+                rate_windows[key] = (current[0], current[1] + 1)
+                if len(rate_windows) > 10000:
+                    cutoff = now - settings.rate_limit_window_seconds
+                    for old in [k for k, value in rate_windows.items() if value[0] < cutoff][:5000]:
+                        rate_windows.pop(old, None)
+        response = await call_next(request)
+        response.set_cookie("memflow_owner", owner, httponly=True, samesite="strict",
+                            secure=settings.cookie_secure or request.url.scheme == "https", max_age=86400, path="/")
+        logger.info("http_request", extra={"method": request.method, "path": request.url.path,
+                    "status_code": response.status_code, "duration_seconds": round(time.perf_counter()-started, 6)})
+        return response
 
     def emit(event, session_id=None, **details):
+        if settings.public_demo:
+            details = {key: value for key, value in details.items() if key not in {"text_delta", "replace_text", "token_id", "prompt", "generated_text", "request"}}
         with state.lock:
             state.next_event_id += 1
             state.events.append({"id": state.next_event_id, "timestamp": _now(), "event": event,
@@ -123,15 +179,30 @@ def create_app(max_queue_capacity=None):
                                   if event.get("session_id") == state.session_id][-80:]
             return snapshot
 
+    def public_model_management():
+        result = state.model_manager.snapshot() if state.model_manager else None
+        if settings.public_demo and result:
+            for descriptor in result.get("registered_models", []):
+                descriptor.pop("path", None)
+            for instance in result.get("loaded_models", {}).values():
+                instance["sessions"] = []
+        return result
+
+    def public_scheduling_snapshot():
+        snapshot = state.request_manager.scheduling_snapshot()
+        if settings.public_demo:
+            snapshot = {**snapshot, "decisions": []}
+        return snapshot
+
     def telemetry():
-        model_management = state.model_manager.snapshot() if state.model_manager else None
+        model_management = public_model_management()
         with state.lock:
             adapter = state.adapter
             engine = state.engine
             rss = psutil.Process().memory_info().rss
             manager = getattr(adapter, "memory_manager", None)
             batching = state.batching_engine.snapshot() if state.batching_engine else None
-            request_scheduling = state.request_manager.scheduling_snapshot()
+            request_scheduling = public_scheduling_snapshot()
             kv_caches = manager.kv_caches if manager else ()
             pool_stats = manager.kv_pool.snapshot() if manager and manager.kv_pool else None
             prefix_stats = engine.prefix_cache.snapshot() if engine and engine.prefix_cache else None
@@ -204,13 +275,11 @@ def create_app(max_queue_capacity=None):
                 "request_service_fairness": _metric(request_scheduling["active_service_fairness_jain"], "ratio", request_scheduling["active_service_fairness_jain"] is not None, "no active service samples"),
             }
             metrics["managed_committed"] = _metric(accounting["committed_bytes"] if accounting else None, "bytes", bool(accounting), "inference not active" if not accounting else None)
-            return TelemetryResponse(timestamp=_now(), session_id=state.session_id, metrics=metrics,
-                                     registry=registry, events=list(state.events)[-64:],
-                                     kv_pool=pool_stats,
-                                     prefix_cache=prefix_stats,
-                                     request_scheduling=request_scheduling,
+            return TelemetryResponse(timestamp=_now(), session_id=None if settings.public_demo else state.session_id, metrics=metrics,
+                                     registry=registry, events=[] if settings.public_demo else list(state.events)[-64:],
+                                     kv_pool=pool_stats, prefix_cache=prefix_stats, request_scheduling=request_scheduling,
                                      model_management=model_management,
-                                     request_sessions=state.request_manager.list(limit=1)["active_sessions"])
+                                     request_sessions=[] if settings.public_demo else state.request_manager.list(limit=1)["active_sessions"])
 
     def run_inference(session_id, request, config, model_path, context_length, stop_event):
         adapter = None
@@ -221,6 +290,7 @@ def create_app(max_queue_capacity=None):
             emit("model_loading", session_id)
             tokenizer = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
             inputs = tokenizer(request.prompt, return_tensors="pt")["input_ids"]
+            enforce_limits(request.prompt, int(inputs.shape[1]), request.max_new_tokens)
             if inputs.shape[1] + request.max_new_tokens > context_length:
                 raise ValueError(f"prompt plus requested tokens exceed the checkpoint context length ({context_length})")
             if stop_event.is_set():
@@ -357,6 +427,9 @@ def create_app(max_queue_capacity=None):
                 state.session["updated_at"] = _now()
                 emit("error", session_id, message=str(exc))
         finally:
+            if state.timeout_timer is not None:
+                state.timeout_timer.cancel()
+                state.timeout_timer = None
             try:
                 if engine is not None:
                     with state.lock:
@@ -472,18 +545,18 @@ def create_app(max_queue_capacity=None):
     capacity = max_queue_capacity
     if capacity is None:
         try:
-            capacity = int(os.environ.get("MEMFLOW_MAX_QUEUE_CAPACITY", "16"))
+            capacity = settings.queue_capacity
         except ValueError:
-            capacity = 16
+            capacity = settings.queue_capacity
     try:
-        max_sessions = max(1, int(os.environ.get("MEMFLOW_MAX_CONCURRENT_SESSIONS", "2")))
+        max_sessions = settings.max_concurrent_requests
     except ValueError:
-        max_sessions = 2
+        max_sessions = settings.max_concurrent_requests
     batch_mode = os.environ.get("MEMFLOW_BATCH_MODE", "continuous").lower()
     if batch_mode not in {"continuous", "static", "sequential"}:
         raise ValueError("MEMFLOW_BATCH_MODE must be continuous, static, or sequential")
     try:
-        max_batch_size = max(1, int(os.environ.get("MEMFLOW_MAX_BATCH_SIZE", "2")))
+        max_batch_size = settings.max_batch_size
         batch_token_budget = max(1, int(os.environ.get("MEMFLOW_BATCH_TOKEN_BUDGET", "2048")))
         prefill_token_budget = max(1, int(os.environ.get("MEMFLOW_PREFILL_TOKEN_BUDGET", str(batch_token_budget))))
         decode_token_budget = max(1, int(os.environ.get("MEMFLOW_DECODE_TOKEN_BUDGET", str(batch_token_budget))))
@@ -518,9 +591,19 @@ def create_app(max_queue_capacity=None):
                                                state.model_manager.batch_engine(engine)
                                                if state.model_manager is not None else None))
 
-    descriptors, model_paths = available_models()
+    def model_catalog():
+        descriptors, paths = available_models()
+        if settings.public_demo:
+            allowed = set(settings.approved_model_ids)
+            descriptors = [item for item in descriptors if item["id"] in allowed]
+            paths = {key: value for key, value in paths.items() if key in allowed}
+        return descriptors, paths
+
+    descriptors, model_paths = model_catalog()
     try:
         global_budget = max(1, int(os.environ.get("MEMFLOW_GLOBAL_MEMORY_BYTES", state.config["budget_bytes"])))
+        if settings.public_demo:
+            global_budget = min(global_budget, 1024 * 1024 * 1024)
         configured_quotas = json.loads(os.environ.get("MEMFLOW_MODEL_QUOTAS", "{}"))
         if not isinstance(configured_quotas, dict) or any(
                 not isinstance(value, int) or value < 1 for value in configured_quotas.values()):
@@ -570,6 +653,27 @@ def create_app(max_queue_capacity=None):
         idle_timeout_seconds=idle_seconds,
         eviction_policy=os.environ.get("MEMFLOW_MODEL_EVICTION_POLICY", "lru").lower())
 
+    def owner_id(request):
+        return getattr(request.state, "owner_id", "")
+
+    def own_request(request, request_id, include_prompt=False):
+        snapshot = state.request_manager.get(request_id, include_prompt=include_prompt)
+        if snapshot is None or (settings.public_demo and state.request_owners.get(request_id) != owner_id(request)):
+            return None
+        return snapshot
+
+    def public_admin_guard():
+        if settings.public_demo:
+            raise HTTPException(403, "administrative controls are disabled in public demo mode")
+
+    def enforce_limits(prompt, token_count, generated_tokens=None):
+        if len(prompt) > settings.max_prompt_chars:
+            raise HTTPException(413, f"prompt exceeds configured limit ({settings.max_prompt_chars} characters)")
+        if token_count > settings.max_prompt_tokens:
+            raise HTTPException(413, f"prompt exceeds configured limit ({settings.max_prompt_tokens} tokens)")
+        if generated_tokens is not None and generated_tokens > settings.max_generated_tokens:
+            raise HTTPException(422, f"generated token request exceeds configured limit ({settings.max_generated_tokens})")
+
     def tokenize_for_request(model_path, prompt):
         from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
@@ -577,13 +681,13 @@ def create_app(max_queue_capacity=None):
 
     def local_api_auth(request):
         expected = os.environ.get("MEMFLOW_API_KEY")
-        if expected and not secrets.compare_digest(request.headers.get("authorization", ""), f"Bearer {expected}"):
+        if expected and not hmac.compare_digest(request.headers.get("authorization", ""), f"Bearer {expected}"):
             raise HTTPException(401, "valid local API key required", headers={"WWW-Authenticate": "Bearer"})
 
     @app.get("/v1/models")
     async def openai_models(request: Request):
         local_api_auth(request)
-        descriptors, paths = available_models()
+        descriptors, paths = model_catalog()
         return {"object": "list", "data": [
             {"id": item["id"], "object": "model", "created": int(paths[item["id"]].stat().st_mtime),
              "owned_by": "memflow"}
@@ -597,9 +701,10 @@ def create_app(max_queue_capacity=None):
     @app.post("/v1/completions")
     async def openai_completions(body: CompletionRequest, request: Request):
         local_api_auth(request)
+        enforce_limits(body.prompt, 0, body.max_tokens)
         if body.stream_options is not None and not body.stream:
             raise HTTPException(422, "stream_options requires stream=true")
-        descriptors, paths = available_models()
+        descriptors, paths = model_catalog()
         model_path = paths.get(body.model)
         if model_path is None:
             raise HTTPException(404, f"model {body.model!r} is not an available local checkpoint; see GET /v1/models")
@@ -609,17 +714,21 @@ def create_app(max_queue_capacity=None):
                 raise HTTPException(409, "a legacy inference session is running")
             runtime = EngineConfig.from_mapping({key: value for key, value in state.config.items()
                                                  if key not in {"model", "telemetry_interval_seconds"}}).to_dict()
+        if settings.public_demo:
+            runtime["prefix_cache_enabled"] = False
         try:
             tokens = await asyncio.to_thread(tokenize_for_request, model_path, body.prompt)
         except Exception as exc:
-            raise HTTPException(422, f"could not tokenize prompt with the local checkpoint: {exc}") from exc
+            raise HTTPException(422, "could not tokenize prompt with the local checkpoint") from exc
+        enforce_limits(body.prompt, len(tokens), body.max_tokens)
         stops = [body.stop] if isinstance(body.stop, str) else (body.stop or [])
         submitted_at = _now()
         item = InferenceRequest(model_id=body.model, input_tokens=tokens, prompt=body.prompt,
             request_id=f"cmpl-{uuid.uuid4().hex}", created_at=submitted_at,
             generation_parameters={"max_new_tokens": body.max_tokens, "temperature": body.temperature,
                                    "top_k": 0, "top_p": body.top_p, "seed": body.seed,
-                                   "stop": stops, "runtime": runtime})
+                                   "stop": stops, "runtime": runtime,
+                                   "request_timeout_seconds": settings.request_timeout_seconds})
         try:
             state.request_manager.submit(
                 item, admission_check=lambda candidate: estimate_request(candidate, descriptor, runtime, model_path))
@@ -628,6 +737,9 @@ def create_app(max_queue_capacity=None):
         except ValueError as exc:
             message = str(exc)
             raise HTTPException(507 if "capacity" in message else 422, message) from exc
+        state.request_owners[item.request_id] = owner_id(request)
+        if len(state.request_owners) > 4096:
+            state.request_owners.pop(next(iter(state.request_owners)))
         created = int(submitted_at)
 
         def usage(snapshot):
@@ -642,19 +754,23 @@ def create_app(max_queue_capacity=None):
                     "logprobs": None, "finish_reason": finish_reason}], "usage": usage_value}
 
         terminal = {"Completed", "Cancelled", "Failed"}
+        deadline = time.monotonic() + settings.request_timeout_seconds
         if not body.stream:
             try:
                 while True:
                     if await request.is_disconnected():
                         state.request_manager.cancel(item.request_id)
                         return None
+                    if time.monotonic() >= deadline:
+                        state.request_manager.cancel(item.request_id)
+                        raise HTTPException(504, "inference request timed out")
                     snapshot = state.request_manager.get(item.request_id)
                     if snapshot["state"] in terminal:
                         break
                     await asyncio.sleep(0.05)
                 if snapshot["state"] != "Completed":
                     message = snapshot["error"] or f"generation {snapshot['state'].lower()}"
-                    status = (507 if snapshot["state"] == "Failed" and
+                    status = (504 if "timed out" in message.lower() else 507 if snapshot["state"] == "Failed" and
                               any(word in message.lower() for word in ("memory", "capacity", "resource"))
                               else 503 if snapshot["state"] == "Failed" else 499)
                     raise HTTPException(status, message)
@@ -670,6 +786,11 @@ def create_app(max_queue_capacity=None):
                 while True:
                     if await request.is_disconnected():
                         break
+                    if time.monotonic() >= deadline:
+                        state.request_manager.cancel(item.request_id)
+                        yield f"data: {json.dumps({'error': {'message': 'inference request timed out', 'type': 'server_error'}})}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
                     snapshot = state.request_manager.get(item.request_id)
                     done = snapshot["state"] in terminal
                     visible = snapshot["generated_text"] if done or not hold else snapshot["generated_text"][:-hold]
@@ -725,17 +846,28 @@ def create_app(max_queue_capacity=None):
             return estimate, f"{kind} estimate ({estimate} bytes) exceeds model admission capacity ({limit} bytes)"
         return estimate, None
 
+    @app.get("/health/live")
+    async def health_live():
+        return {"status": "ok"}
+
+    @app.get("/health/ready")
+    async def health_ready():
+        ready = not state.closed and state.request_manager is not None and state.model_registry is not None and bool(state.model_registry.list())
+        if not ready:
+            raise HTTPException(503, "inference service is not ready")
+        return {"status": "ready", "available_models": len(state.model_registry.list())}
+
     @app.get("/api/health", response_model=StatusResponse)
     async def health():
         requests = state.request_manager.list(limit=1)
         active = requests.get("active")
         if active is not None and not (state.future is not None and not state.future.done()):
-            return StatusResponse(timestamp=_now(), session_id=active["request_id"], status="running")
+            return StatusResponse(timestamp=_now(), session_id=None if settings.public_demo else active["request_id"], status="running")
         if requests["queued_count"] and state.status == "idle":
-            return StatusResponse(timestamp=_now(), session_id=requests["queued"][0]["request_id"], status="queued")
+            return StatusResponse(timestamp=_now(), session_id=None if settings.public_demo else requests["queued"][0]["request_id"], status="queued")
         if not requests["active_count"] and not (state.future is not None and not state.future.done()):
-            return StatusResponse(timestamp=_now(), session_id=state.session_id, status="idle")
-        return StatusResponse(timestamp=_now(), session_id=state.session_id, status=state.status)
+            return StatusResponse(timestamp=_now(), session_id=None if settings.public_demo else state.session_id, status="idle")
+        return StatusResponse(timestamp=_now(), session_id=None if settings.public_demo else state.session_id, status=state.status)
 
     @app.get("/api/system", response_model=SystemResponse)
     async def system():
@@ -744,15 +876,16 @@ def create_app(max_queue_capacity=None):
 
     @app.get("/api/models", response_model=ModelsResponse)
     async def models():
-        descriptors, _ = available_models()
+        descriptors, _ = model_catalog()
         return ModelsResponse(timestamp=_now(), models=descriptors)
 
     @app.get("/api/model-management")
     async def model_management():
-        return {"timestamp": _now(), **state.model_manager.snapshot()}
+        return {"timestamp": _now(), **public_model_management()}
 
     @app.post("/api/models/{model_id}/unload")
     async def unload_model(model_id: str):
+        public_admin_guard()
         if state.model_registry.get(model_id) is None:
             raise HTTPException(404, "registered local model not found")
         try:
@@ -764,21 +897,37 @@ def create_app(max_queue_capacity=None):
 
     @app.get("/api/inference/session", response_model=SessionResponse)
     async def inference_session():
-        return SessionResponse(timestamp=_now(), session=session_snapshot())
+        return SessionResponse(timestamp=_now(), session=None if settings.public_demo else session_snapshot())
 
     @app.get("/api/requests", response_model=RequestListResponse)
-    async def list_requests(limit: int = 100):
-        return RequestListResponse(**state.request_manager.list(limit))
+    async def list_requests(request: Request, limit: int = 100):
+        if not 1 <= limit <= 512:
+            raise HTTPException(422, "limit must be between 1 and 512")
+        listing = state.request_manager.list(limit=512 if settings.public_demo else limit)
+        if settings.public_demo:
+            mine = owner_id(request)
+            allowed = lambda item: state.request_owners.get(item["request_id"]) == mine
+            listing["requests"] = [item for item in listing["requests"] if allowed(item)][:limit]
+            listing["queued"] = [item for item in listing["queued"] if allowed(item)][:limit]
+            listing["active_sessions"] = [item for item in listing["active_sessions"] if allowed(item)]
+            listing["active"] = next(iter(listing["active_sessions"]), None)
+            listing["queued_count"] = len(listing["queued"])
+            listing["completed_count"] = sum(item["state"] == "Completed" for item in listing["requests"])
+            listing["active_count"] = len(listing["active_sessions"])
+        else:
+            listing["requests"] = listing["requests"][:limit]
+        return RequestListResponse(**listing)
 
     @app.get("/api/request-scheduling")
     async def get_request_scheduling():
-        return {"timestamp": _now(), "scheduling": state.request_manager.scheduling_snapshot(),
+        return {"timestamp": _now(), "scheduling": public_scheduling_snapshot(),
                 "batch_token_budget": batch_token_budget,
                 "prefill_token_budget": prefill_token_budget,
                 "decode_token_budget": decode_token_budget}
 
     @app.post("/api/request-scheduling")
     async def set_request_scheduling(update: RequestSchedulingUpdate):
+        public_admin_guard()
         nonlocal prefill_token_budget, decode_token_budget
         with state.lock:
             if state.request_manager.has_requests or (state.future is not None and not state.future.done()):
@@ -800,11 +949,14 @@ def create_app(max_queue_capacity=None):
         return await get_request_scheduling()
 
     @app.post("/api/requests", response_model=RequestResponse, status_code=202)
-    async def submit_request(body: RequestSubmission):
+    async def submit_request(body: RequestSubmission, request: Request):
         submitted_at = _now()
         if not body.prompt.strip():
             raise HTTPException(422, "prompt must contain non-whitespace text")
-        descriptors, paths = available_models()
+        enforce_limits(body.prompt, 0, body.max_new_tokens)
+        if settings.public_demo and body.priority:
+            raise HTTPException(422, "priority overrides are disabled in public demo mode")
+        descriptors, paths = model_catalog()
         model_path = paths.get(body.model_id)
         if model_path is None:
             raise HTTPException(404, "local GPT-2 checkpoint is unavailable; see GET /api/models")
@@ -816,6 +968,8 @@ def create_app(max_queue_capacity=None):
             runtime_update = body.runtime.model_dump(exclude_unset=True) if body.runtime else {}
             runtime = base.updated({key: value for key, value in runtime_update.items()
                                     if value is not None}).to_dict()
+            if settings.public_demo:
+                runtime["prefix_cache_enabled"] = False
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         if runtime["device"] == "mps" and not mps_available():
@@ -823,32 +977,38 @@ def create_app(max_queue_capacity=None):
         try:
             tokens = await asyncio.to_thread(tokenize_for_request, model_path, body.prompt)
         except Exception as exc:
-            raise HTTPException(422, f"could not tokenize request with the local checkpoint: {exc}") from exc
+            raise HTTPException(422, "could not tokenize request with the local checkpoint") from exc
+        enforce_limits(body.prompt, len(tokens), body.max_new_tokens)
         parameters = {"max_new_tokens": body.max_new_tokens, "temperature": body.temperature,
                       "top_k": body.top_k, "top_p": body.top_p, "seed": body.seed,
                       "runtime": runtime}
-        request = InferenceRequest(model_id=body.model_id, input_tokens=tokens,
-                                   generation_parameters=parameters, prompt=body.prompt,
-                                   created_at=submitted_at, priority=body.priority)
+        queued_request = InferenceRequest(model_id=body.model_id, input_tokens=tokens,
+                                          generation_parameters={**parameters, "request_timeout_seconds": settings.request_timeout_seconds}, prompt=body.prompt,
+                                          created_at=submitted_at, priority=body.priority)
         try:
             snapshot = state.request_manager.submit(
-                request, admission_check=lambda item: estimate_request(item, descriptor, runtime, model_path))
+                queued_request, admission_check=lambda item: estimate_request(item, descriptor, runtime, model_path))
         except OverflowError as exc:
             raise HTTPException(429, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        state.request_owners[snapshot["request_id"]] = owner_id(request)
+        if len(state.request_owners) > 4096:
+            state.request_owners.pop(next(iter(state.request_owners)))
         return RequestResponse(timestamp=_now(), request=snapshot)
 
     @app.get("/api/requests/{request_id}", response_model=RequestResponse)
-    async def get_request(request_id: str):
-        snapshot = state.request_manager.get(request_id, include_prompt=True)
+    async def get_request(request_id: str, request: Request):
+        snapshot = own_request(request, request_id, include_prompt=True)
         if snapshot is None:
             raise HTTPException(404, "inference request not found")
         return RequestResponse(timestamp=_now(), request=snapshot)
 
     @app.post("/api/requests/{request_id}/cancel", response_model=RequestCancelResponse)
-    async def cancel_request(request_id: str):
-        before = state.request_manager.get(request_id)
+    async def cancel_request(request_id: str, request: Request):
+        before = own_request(request, request_id)
+        if before is None:
+            raise HTTPException(404, "inference request not found")
         snapshot = state.request_manager.cancel(request_id)
         if snapshot is None:
             raise HTTPException(404, "inference request not found")
@@ -862,6 +1022,7 @@ def create_app(max_queue_capacity=None):
 
     @app.post("/api/prefix-cache/clear")
     async def clear_prefix_cache():
+        public_admin_guard()
         with state.lock:
             engine = state.engine
         if engine is None or engine.prefix_cache is None:
@@ -873,7 +1034,7 @@ def create_app(max_queue_capacity=None):
     @app.get("/api/config/capabilities", response_model=ConfigCapabilitiesResponse)
     async def config_capabilities():
         def field(description, **kwargs):
-            return ConfigFieldCapability(editable=True, description=description, **kwargs)
+            return ConfigFieldCapability(editable=not settings.public_demo, description=description, **kwargs)
         unavailable = lambda description, reason: ConfigFieldCapability(
             editable=False, description=description, reason=reason)
         return ConfigCapabilitiesResponse(timestamp=_now(), fields={
@@ -905,6 +1066,7 @@ def create_app(max_queue_capacity=None):
 
     @app.post("/api/config", response_model=ConfigResponse)
     async def set_config(request: ConfigUpdate):
+        public_admin_guard()
         with state.lock:
             if (state.future is not None and not state.future.done()) or state.request_manager.has_requests:
                 raise HTTPException(409, "cannot change configuration during inference")
@@ -940,13 +1102,14 @@ def create_app(max_queue_capacity=None):
                          "metrics": {"missed_deadlines": scheduler.missed_deadlines,
                                      "io_wait_seconds": scheduler.io_wait_seconds}}
                         if scheduler is not None else state.schedule_snapshot)
-            return {"timestamp": _now(), "session_id": state.session_id, "status": state.status,
-                    "timeline": list(scheduler.timeline[-256:]) if scheduler is not None else state.timeline_snapshot,
-                    "schedule": schedule,
+            return {"timestamp": _now(), "session_id": None if settings.public_demo else state.session_id,
+                    "status": state.status,
+                    "timeline": [] if settings.public_demo else (list(scheduler.timeline[-256:]) if scheduler is not None else state.timeline_snapshot),
+                    "schedule": None if settings.public_demo else schedule,
                     "plan": adapter.execution_graph.to_dict() if adapter is not None and hasattr(adapter, "execution_graph") else state.execution_plan,
-                    "events": list(state.events)[-256:],
-                    "engine_events": state.engine.events() if state.engine is not None else
-                    (state.last_engine_snapshot or {}).get("events", [])}
+                    "events": [] if settings.public_demo else list(state.events)[-256:],
+                    "engine_events": [] if settings.public_demo else (state.engine.events() if state.engine is not None else
+                    (state.last_engine_snapshot or {}).get("events", []))}
 
     @app.get("/api/engine")
     async def engine_state():
@@ -957,12 +1120,17 @@ def create_app(max_queue_capacity=None):
             session_id = state.session_id
             fallback_config = {key: value for key, value in state.config.items()
                                if key not in {"model", "telemetry_interval_seconds"}}
-        return {"timestamp": _now(), "session_id": session_id,
+        execution = engine.execution_state() if engine else snapshot.get("execution")
+        metrics_snapshot = engine.metrics_snapshot() if engine else snapshot.get("metrics")
+        if settings.public_demo:
+            if execution:
+                execution = {**execution, "session_id": None, "sessions": []}
+            if metrics_snapshot:
+                metrics_snapshot = {**metrics_snapshot, "session_id": None}
+        return {"timestamp": _now(), "session_id": None if settings.public_demo else session_id,
                 "configuration": engine.configuration() if engine else snapshot.get("configuration", fallback_config),
-                "execution": engine.execution_state() if engine else snapshot.get("execution"),
-                "memory": engine.memory_snapshot() if engine else snapshot.get("memory"),
-                "batching": batching.snapshot() if batching else None,
-                "metrics": engine.metrics_snapshot() if engine else snapshot.get("metrics")}
+                "execution": execution, "memory": engine.memory_snapshot() if engine else snapshot.get("memory"),
+                "batching": batching.snapshot() if batching else None, "metrics": metrics_snapshot}
 
     @app.get("/api/benchmarks")
     async def benchmarks():
@@ -970,12 +1138,14 @@ def create_app(max_queue_capacity=None):
 
     @app.post("/api/inference/start", response_model=StatusResponse)
     async def start(request: InferenceStart):
+        public_admin_guard()
+        enforce_limits(request.prompt, 0, request.max_new_tokens)
         with state.lock:
             if (state.future is not None and not state.future.done()) or state.request_manager.has_requests:
                 raise HTTPException(409, "an inference session is already running")
             if not request.prompt.strip():
                 raise HTTPException(422, "prompt must contain non-whitespace text")
-            descriptors, paths = available_models()
+            descriptors, paths = model_catalog()
             if request.model_id not in paths:
                 raise HTTPException(404, "local GPT-2 checkpoint is unavailable; see GET /api/models")
             descriptor = next(item for item in descriptors if item["id"] == request.model_id)
@@ -1002,6 +1172,16 @@ def create_app(max_queue_capacity=None):
             state.execution_plan = None; state.schedule_snapshot = None; state.timeline_snapshot = []
             state.last_engine_snapshot = None
             emit("inference_started", session_id)
+            def expire_legacy_request():
+                stop_event.set()
+                with state.lock:
+                    if state.session_id == session_id and state.session is not None:
+                        state.session["error"] = "request timed out"
+                        state.session["status"] = "cancelling"
+                        state.session["updated_at"] = _now()
+            state.timeout_timer = Timer(settings.request_timeout_seconds, expire_legacy_request)
+            state.timeout_timer.daemon = True
+            state.timeout_timer.start()
             state.future = state.executor.submit(
                 lambda: _run_legacy_serial(session_id, request, runtime, paths[request.model_id],
                                            descriptor["context_length"], stop_event))
@@ -1009,6 +1189,7 @@ def create_app(max_queue_capacity=None):
 
     @app.post("/api/inference/stop", response_model=StatusResponse)
     async def stop():
+        public_admin_guard()
         with state.lock:
             legacy_running = state.future is not None and not state.future.done()
             if not legacy_running and state.request_manager.busy:
@@ -1034,6 +1215,11 @@ def create_app(max_queue_capacity=None):
 
     @app.websocket("/ws/metrics")
     async def websocket_metrics(websocket: WebSocket):
+        if settings.public_demo:
+            origin = websocket.headers.get("origin")
+            if not origin or origin not in settings.cors_origins:
+                await websocket.close(code=1008)
+                return
         await websocket.accept()
         signal = asyncio.Event()
         subscriber = (asyncio.get_running_loop(), signal)
@@ -1043,9 +1229,9 @@ def create_app(max_queue_capacity=None):
             while True:
                 signal.clear()
                 with state.lock:
-                    events = list(state.events)[-32:]
+                    events = [] if settings.public_demo else list(state.events)[-32:]
                 await websocket.send_json({"telemetry": telemetry().model_dump(), "events": events,
-                                           "session": session_snapshot()})
+                                           "session": None if settings.public_demo else session_snapshot()})
                 try:
                     await asyncio.wait_for(signal.wait(), timeout=max(0.1, float(state.config["telemetry_interval_seconds"])))
                 except asyncio.TimeoutError:

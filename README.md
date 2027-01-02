@@ -116,10 +116,36 @@ cd frontend && npm ci && cd ..
 bash scripts/console.sh
 ```
 
-Open `http://127.0.0.1:5173`. The launcher binds both services to localhost
-and stops the backend when the frontend process exits. Override ports with
-`MEMFLOW_API_PORT` and `MEMFLOW_FRONTEND_PORT`. To build the production frontend,
-run `cd frontend && npm run build`.
+Open the URL printed by the launcher. The launcher binds both services to
+localhost by default and stops the backend when the frontend process exits.
+Override bind addresses with `MEMFLOW_API_HOST` and `MEMFLOW_FRONTEND_HOST`,
+and ports with `MEMFLOW_API_PORT` and `MEMFLOW_FRONTEND_PORT`. To build the
+production frontend, run `cd frontend && npm run build`.
+
+## Production readiness and public demo
+
+Copy `.env.example` to `.env` and set the values for the deployment. The shell
+launcher does not read `.env` automatically; load it with `set -a; source .env;
+set +a` before starting. `frontend/.env.example` documents the optional frontend
+API base URL. `MEMFLOW_CORS_ORIGINS` is an exact comma-separated allowlist; it
+has no wildcard default. The launcher supplies its frontend origin for local
+use. Configure HTTPS and a trusted reverse proxy before public exposure.
+
+`PUBLIC_DEMO_MODE=true` enables conservative caps, restricts models to the exact
+IDs in `MEMFLOW_APPROVED_MODEL_IDS`, disables prefix caching and administrative
+writes, and scopes request history and details to a random HttpOnly browser
+session cookie. It also hides global request identifiers and model filesystem
+paths. Rate limits and in-memory ownership state apply per process; they reset
+on restart and do not coordinate across workers. Keep one worker and do not
+trust forwarded client IP headers unless a trusted proxy sets them safely.
+
+The API only loads already-present local GPT-2 safetensors checkpoints. Public
+HTTP requests cannot provide filesystem paths or trigger model downloads.
+Readiness reports 503 when there are no locally registered checkpoints. Resource
+quotas and admission estimates are not operating-system memory caps: process RSS,
+PyTorch workspaces, and allocator behavior can exceed managed-memory accounting.
+See [docs/security_and_deployment.md](docs/security_and_deployment.md) for
+limits, the manual smoke commands, and known deployment blockers.
 
 Generation needs a complete local GPT-2 safetensors checkpoint in
 `models/<name>/` or the Hugging Face cache. The console lists missing models as

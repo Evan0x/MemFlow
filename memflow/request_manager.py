@@ -294,8 +294,24 @@ class RequestManager:
                      score=detail["score"], reason=detail["reason"])
         return selected
 
+    @staticmethod
+    def _expired(request):
+        timeout = request.generation_parameters.get("request_timeout_seconds")
+        return timeout is not None and time.time() - request.created_at >= float(timeout)
+
+    def _expire_queued(self, pending):
+        for request in pending:
+            if self._expired(request):
+                removed = self.queue.remove(request.request_id)
+                if removed is not None:
+                    request.error = "request timed out while queued"
+                    request.timestamps["completed_at"] = time.time()
+                    self._transition(request, RequestState.CANCELLED, message=request.error)
+
     def _next_queued(self):
         while self.queue.wait_for_items():
+            pending = self.queue.snapshot()
+            self._expire_queued(pending)
             pending = self.queue.snapshot()
             if pending:
                 selected = self._choose(pending, "queue")
@@ -468,6 +484,11 @@ class RequestManager:
         ready = deque()
         cohort_started = False
         while True:
+            self._expire_queued(self.queue.snapshot())
+            for active_request, _ in ready:
+                if self._expired(active_request):
+                    active_request.error = "request timed out during inference"
+                    active_request.cancel_event.set()
             if not ready:
                 cohort_started = False
                 request = self._next_queued()

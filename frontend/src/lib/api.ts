@@ -1,9 +1,9 @@
 import type { BenchmarksResponse, ConfigCapabilitiesResponse, ConfigResponse, ConfigUpdate, EngineResponse, ExecutionResponse, InferenceStart, ModelsResponse, ModelManagement, RequestListResponse, RequestScheduling, RequestSubmission, SessionResponse, StatusResponse, SystemResponse, TelemetryResponse } from '../types/api'
 
-const BASE_URL = (import.meta.env.VITE_MEMFLOW_API_URL || 'http://127.0.0.1:8000').replace(/\/$/, '')
+const BASE_URL = (import.meta.env.VITE_MEMFLOW_API_URL || '').replace(/\/$/, '')
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${BASE_URL}${path}`, { headers: { 'Content-Type': 'application/json' }, ...init })
+  const response = await fetch(`${BASE_URL}${path}`, { credentials: 'include', headers: { 'Content-Type': 'application/json' }, ...init })
   if (!response.ok) throw new Error(`${response.status}: ${await response.text()}`)
   return response.json() as Promise<T>
 }
@@ -32,5 +32,5 @@ export const api = {
   updateRequestScheduling: (body: Record<string, unknown>) => request<RequestScheduling>('/api/request-scheduling', { method: 'POST', body: JSON.stringify(body) }),
   modelManagement: () => request<ModelManagement>('/api/model-management'),
   unloadModel: (modelId: string) => request<{ timestamp: number; model_id: string; unloaded_instances: number }>(`/api/models/${encodeURIComponent(modelId)}/unload`, { method: 'POST' }),
-  metricsSocket: () => `${BASE_URL.replace(/^http/, 'ws')}/ws/metrics`,
+  metricsSocket: () => BASE_URL ? `${BASE_URL.replace(/^http/, 'ws')}/ws/metrics` : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/metrics`,
 }
